@@ -52,7 +52,7 @@ TELEGRAM_SESSION.headers.update({
 DATA_EXECUTOR = ThreadPoolExecutor(max_workers=6)
 
 # =====================================================================
-# 1. PDF ROADMAP CONFIGURATION ($5,000 TWO-STEP FUNDED ACCOUNT)
+# 1. CONFIGURATION ($100 RISK / TRADE · MAX 1 A+ TRADE / DAY)
 # =====================================================================
 BOT_TOKEN = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID   = os.getenv("CHAT_ID") or "5610520408"
@@ -60,15 +60,15 @@ CHAT_ID   = os.getenv("CHAT_ID") or "5610520408"
 STARTING_CAPITAL_USD             = 5000.0
 HIGH_WATER_MARK_USD              = 5000.0
 
-RISK_PER_TRADE_USD               = 12.50  # 0.25% of $5,000
-DAILY_STOP_LOSS_USD              = 25.00  # 0.50% of $5,000
-WEEKLY_STOP_LOSS_USD             = 75.00  # 1.50% of $5,000
-MAX_DRAWDOWN_REVIEW_USD          = 100.00 # 2.00% of $5,000
+RISK_PER_TRADE_USD               = 100.00  # Max $100 loss per trade (incl. spread/cost)
+DAILY_STOP_LOSS_USD              = 100.00  # Stop for the day after -$100 loss
+WEEKLY_STOP_LOSS_USD             = 300.00  # Weekly stop at -$300
+MAX_DRAWDOWN_REVIEW_USD          = 500.00  # Max drawdown review at -$500
 
-MAX_DAILY_TRADES                 = 2
-MAX_DAILY_LOSS_COUNT             = 2
-PRIMARY_RR_TARGET                = 2.00   # 1:2 RR
-BREAKEVEN_LOCK_R                 = 1.00   # 1:1 Breakeven Lock
+MAX_DAILY_TRADES                 = 1       # Strictly 1 A+ trade per day
+MAX_DAILY_LOSS_COUNT             = 1       # Stop for the day after 1 loss
+PRIMARY_RR_TARGET                = 2.00    # 1:2 RR ($100 risk -> $200 target)
+BREAKEVEN_LOCK_R                 = 1.00    # 1:1 (+$100) Breakeven Lock
 PRE_ALERT_EXPIRY_MINUTES         = 25
 MAX_TRADE_HOLD_MINUTES           = 90
 
@@ -97,9 +97,9 @@ FOREX_PAIRS = {
         "unit_name": "Pts",
         "usd_exposure": "SHORT_USD_ON_BUY",
         "min_sl_dist": 2.80,
-        "max_sl_dist": 12.15,
+        "max_sl_dist": 15.00,
         "min_lot": 0.01,
-        "max_lot_cap": 0.05,
+        "max_lot_cap": 0.50,
         "heatmap_bin_size": 3.00,
         "heatmap_min_wall_gap": 12.0,
         "heatmap_min_dist_from_spot": 8.0,
@@ -121,9 +121,9 @@ FOREX_PAIRS = {
         "unit_name": "Pts",
         "usd_exposure": "SHORT_USD_ON_BUY",
         "min_sl_dist": 160.0,
-        "max_sl_dist": 1200.0,
+        "max_sl_dist": 1500.0,
         "min_lot": 0.01,
-        "max_lot_cap": 0.05,
+        "max_lot_cap": 0.50,
         "heatmap_bin_size": 100.0,
         "heatmap_min_wall_gap": 500.0,
         "heatmap_min_dist_from_spot": 300.0,
@@ -330,7 +330,7 @@ def check_news_window_for_pair(pair_info):
     return True, "Clear"
 
 # =====================================================================
-# 4. $5,000 TWO-STEP RISK MANAGEMENT & JOURNAL ENGINE
+# 4. RISK MANAGEMENT ($100 RISK · MAX 1 TRADE/DAY) & JOURNAL ENGINE
 # =====================================================================
 def get_live_account_metrics(live_prices_map=None):
     global HIGH_WATER_MARK_USD
@@ -365,35 +365,35 @@ def check_funded_account_risk_rules(live_prices_map=None):
         if not dd_halt_announced:
             dd_halt_announced = True
             send_telegram_message(
-                f"🛑 <b>DRAWDOWN REVIEW THRESHOLD REACHED (-${current_dd:.2f} / 2.0%)</b>\n"
+                f"🛑 <b>DRAWDOWN REVIEW THRESHOLD REACHED (-${current_dd:.2f})</b>\n"
                 f"Peak/Starting Balance: <code>${reference_peak:.2f}</code> | Current Equity: <code>${eq:.2f}</code>\n"
                 f"Trading paused to review rule compliance."
             )
-        return False, 0.0, "Max Drawdown Review Threshold (-$100)"
+        return False, 0.0, f"Max Drawdown Review Threshold (-${MAX_DRAWDOWN_REVIEW_USD:.0f})"
 
     if week_net_pnl <= -WEEKLY_STOP_LOSS_USD:
         if not weekly_halt_announced:
             weekly_halt_announced = True
             send_telegram_message(
-                f"🛑 <b>WEEKLY STOP REACHED (-${abs(week_net_pnl):.2f} / 1.5%)</b>\n"
-                f"Weekly loss reached -$75. Trading stopped for the week."
+                f"🛑 <b>WEEKLY STOP REACHED (-${abs(week_net_pnl):.2f})</b>\n"
+                f"Weekly loss reached -${WEEKLY_STOP_LOSS_USD:.0f}. Trading stopped for the week."
             )
-        return False, 0.0, "Weekly Stop Reached (-$75)"
+        return False, 0.0, f"Weekly Stop Reached (-${WEEKLY_STOP_LOSS_USD:.0f})"
 
     if day_net_pnl <= -DAILY_STOP_LOSS_USD or losses_today >= MAX_DAILY_LOSS_COUNT:
         if not daily_halt_announced:
             daily_halt_announced = True
             send_telegram_message(
-                f"🛡️ <b>DAILY STOP TRIGGERED (Today: ${day_net_pnl:+.2f} | Losses: {losses_today}/2)</b>\n"
-                f"Maximum daily stop (-$25 or 2 losses) reached. Done for today."
+                f"🛡️ <b>DAILY STOP TRIGGERED (Today: ${day_net_pnl:+.2f} | Losses: {losses_today}/{MAX_DAILY_LOSS_COUNT})</b>\n"
+                f"Maximum daily stop (-${DAILY_STOP_LOSS_USD:.0f} or {MAX_DAILY_LOSS_COUNT} loss) reached. Done for today."
             )
-        return False, 0.0, "Daily Stop Reached (-$25 / 2 Losses)"
+        return False, 0.0, f"Daily Stop Reached (-${DAILY_STOP_LOSS_USD:.0f} / {MAX_DAILY_LOSS_COUNT} Loss)"
 
     if trades_today >= MAX_DAILY_TRADES:
-        return False, 0.0, "Max 2 Daily Trades Completed"
+        return False, 0.0, f"Max {MAX_DAILY_TRADES} Daily Trade Completed"
 
     remaining_daily_room = DAILY_STOP_LOSS_USD - abs(min(0.0, day_net_pnl))
-    if remaining_daily_room < 8.0:
+    if remaining_daily_room < 20.0:
         return False, 0.0, "Insufficient Daily Risk Room"
 
     allowed_risk = min(RISK_PER_TRADE_USD, remaining_daily_room)
@@ -419,14 +419,14 @@ def calculate_roadmap_position_size(pair_name, pair_info, sl_dist, max_risk_usd=
     min_lot = pair_info.get("min_lot", 0.01)
     min_lot_risk_usd = loss_per_1_lot * min_lot
 
-    if min_lot_risk_usd > (max_risk_usd + 0.25):
+    if min_lot_risk_usd > (max_risk_usd + 1.00):
         return None, round(min_lot_risk_usd, 2), round(cost_per_1_lot * min_lot, 2)
 
     raw_lot  = max_risk_usd / loss_per_1_lot
-    safe_lot = max(min_lot, min(round(raw_lot, 2), pair_info.get("max_lot_cap", 0.05)))
+    safe_lot = max(min_lot, min(round(raw_lot, 2), pair_info.get("max_lot_cap", 0.50)))
     actual_planned_risk = round(safe_lot * loss_per_1_lot, 2)
 
-    if actual_planned_risk > (max_risk_usd + 0.25):
+    if actual_planned_risk > (max_risk_usd + 1.00):
         safe_lot = round(safe_lot - 0.01, 2)
         if safe_lot < min_lot:
             return None, actual_planned_risk, round(cost_per_1_lot * min_lot, 2)
@@ -446,8 +446,8 @@ def append_to_trading_journal(trade_record, result_r_val, net_pnl_usd, result_la
         "Market": trade_record["mt5_name"],
         "Direction": trade_record.get("direction", "BUY"),
         "1H bias": trade_record.get("h1_bias", "N/A"),
-        "Level / sweep": trade_record.get("swept_level_name", "SMC/ICT Setup"),
-        "5M confirmation": trade_record.get("mss_confirmation", "5M FVG / OTE"),
+        "Level / sweep": trade_record.get("swept_level_name", "Key Level Sweep"),
+        "5M confirmation": trade_record.get("mss_confirmation", "5M MSS + Close"),
         "Entry / SL / TP": f"E:{trade_record['entry']} | SL:{trade_record['sl']} | TP:{trade_record['target']}",
         "Lot": trade_record.get("lot_size", 0.01),
         "Risk $": f"${trade_record['max_risk']:.2f}",
@@ -612,11 +612,7 @@ def fetch_binance_vision_ohlc(binance_symbol, interval_str="5m", limit=220):
     return None
 
 def fetch_live_orderbook_heatmap(binance_symbol, live_spot, bin_size, min_wall_gap, min_dist_from_spot, decimals):
-    """
-    Fetches DEEP live orderbook (limit=5000) from Binance and identifies ONLY genuine major
-    Ask/Bid Liquidity Walls located at least `min_dist_from_spot` away from live price
-    with >= 2.0x median bin notional volume. Never guesses or fabricates walls.
-    """
+    """Deep 5000-level orderbook heatmap; detects only genuine major Ask/Bid Liquidity Walls."""
     if not binance_symbol or live_spot is None or live_spot <= 0:
         return {"ask_walls": [], "bid_walls": [], "book_imbalance_pct": 0.0, "ok": False}
 
@@ -658,7 +654,6 @@ def fetch_live_orderbook_heatmap(binance_symbol, live_spot, bin_size, min_wall_g
                 bid_bins[b_key] = bid_bins.get(b_key, 0.0) + notional
 
             def _select_genuine_major_walls(bins_dict, is_ask=True):
-                # Keep only bins genuinely outside the micro-noise zone (>= min_dist_from_spot)
                 valid_bins = {
                     p: v for p, v in bins_dict.items()
                     if (is_ask and (p - live_spot) >= min_dist_from_spot) or
@@ -673,7 +668,6 @@ def fetch_live_orderbook_heatmap(binance_symbol, live_spot, bin_size, min_wall_g
                 if max_notional <= 0:
                     return []
 
-                # Require genuine heavy concentration (>= 2.0x median bin size)
                 min_genuine_usd = median_notional * 2.0
                 sorted_bins = sorted(valid_bins.items(), key=lambda kv: kv[1], reverse=True)
                 chosen = []
@@ -994,7 +988,7 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
     return df_1h, df_15m, df_5m, live_spot_price
 
 # =====================================================================
-# 6. HIGHER TIMEFRAME (1H / 4H / WEEKLY) MAJOR LEVELS & BIAS ENGINE
+# 6. HIGHER TIMEFRAME (1H / 4H / WEEKLY) MAJOR LEVELS & 1H BIAS ENGINE
 # =====================================================================
 def enrich_price_action_metrics(df):
     df = df.copy()
@@ -1072,7 +1066,7 @@ def extract_roadmap_session_levels_and_1h_bias(df_1h, df_15m, live_spot, decimal
     span_8_1h   = float(recent_8_1h["High"].max() - recent_8_1h["Low"].min())
     ema_gap     = abs(h1_ema20 - h1_ema50)
 
-    if span_8_1h < (atr_1h * 1.35) and ema_gap < (atr_1h * 0.12):
+    if span_8_1h < (atr_1h * 1.40) and ema_gap < (atr_1h * 0.12):
         h1_bias = "RANGING"
     else:
         hh_hl = (len(swing_highs_1h) >= 2 and len(swing_lows_1h) >= 2 and swing_highs_1h[-1] > swing_highs_1h[-2] - atr_1h * 0.15 and swing_lows_1h[-1] >= swing_lows_1h[-2] - atr_1h * 0.10)
@@ -1082,22 +1076,10 @@ def extract_roadmap_session_levels_and_1h_bias(df_1h, df_15m, live_spot, decimal
             h1_bias = "BULLISH"
         elif (h1_close < h1_ema20 and h1_ema20 <= h1_ema50) or (lh_ll and h1_close <= h1_ema50):
             h1_bias = "BEARISH"
-        elif abs(h1_close - h1_ema20) <= (atr_1h * 0.15) and ema_gap <= (atr_1h * 0.15):
+        elif abs(h1_close - h1_ema20) <= (atr_1h * 0.16) and ema_gap <= (atr_1h * 0.16):
             h1_bias = "RANGING"
         else:
             h1_bias = "BULLISH" if h1_close >= h1_ema20 else "BEARISH"
-
-    closed_15m = df_15m.iloc[:-1] if len(df_15m) > 25 else df_15m
-    m15_last   = closed_15m.iloc[-1]
-    m15_close  = float(m15_last["Close"])
-    m15_ema20  = float(m15_last["EMA20"])
-    m15_ema50  = float(m15_last["EMA50"])
-    if m15_close > m15_ema20 and m15_ema20 >= m15_ema50:
-        m15_bias = "BULLISH"
-    elif m15_close < m15_ema20 and m15_ema20 <= m15_ema50:
-        m15_bias = "BEARISH"
-    else:
-        m15_bias = "BULLISH" if m15_close >= m15_ema20 else "BEARISH"
 
     df_1h_utc = closed_1h.copy()
     if "utc_date" not in df_1h_utc.columns:
@@ -1174,7 +1156,6 @@ def extract_roadmap_session_levels_and_1h_bias(df_1h, df_15m, live_spot, decimal
 
     return {
         "h1_bias": h1_bias,
-        "m15_bias": m15_bias,
         "atr_1h": atr_1h,
         "pdh": pdh_price,
         "pdl": pdl_price,
@@ -1190,7 +1171,7 @@ def extract_roadmap_session_levels_and_1h_bias(df_1h, df_15m, live_spot, decimal
     }
 
 # =====================================================================
-# 7. SMC + ICT DUAL STRATEGY ENGINE (ICT 2022 + SMC BOS/OTE)
+# 7. STRATEGY 1 ENGINE ONLY: 1H TREND + 15M SWEEP + 5M MSS + HEATMAP/OF
 # =====================================================================
 def check_sweep_proximity_radar(pair_name, info, roadmap, live_spot, atr_5m):
     if roadmap["h1_bias"] == "RANGING" or atr_5m <= 0:
@@ -1202,7 +1183,7 @@ def check_sweep_proximity_radar(pair_name, info, roadmap, live_spot, atr_5m):
     if pending_pre_alerts.get(pair_name) is not None:
         return
 
-    prox_band = atr_5m * 0.55
+    prox_band = atr_5m * 0.50
     for lv in roadmap["levels"]:
         aligned = (roadmap["h1_bias"] == "BULLISH" and lv["type"] == "LOW_POOL") or \
                   (roadmap["h1_bias"] == "BEARISH" and lv["type"] == "HIGH_POOL")
@@ -1214,15 +1195,16 @@ def check_sweep_proximity_radar(pair_name, info, roadmap, live_spot, atr_5m):
                 last_radar_key[pair_name] = radar_key
                 dec = info["decimals"]
                 send_telegram_message(
-                    f"📡 <b>LIQUIDITY RADAR — {info['mt5_name']} NEAR KEY POOL</b>\n"
+                    f"📡 <b>PAIR LEVEL RADAR — {info['mt5_name']} NEAR KEY AREA</b>\n"
                     f"🧭 <b>1H Bias:</b> <b>{roadmap['h1_bias']}</b> | 🧲 <b>Level:</b> <b>{lv['short']} (<code>{format_price(lv['price'], dec)}</code>)</b>\n"
-                    f"📍 <b>Live Price:</b> <code>{format_price(live_spot, dec)}</code> — Watching ICT 2022 Sweep + 5M FVG."
+                    f"📍 <b>Live Price:</b> <code>{format_price(live_spot, dec)}</code> — Watching 15M sweep + 5M MSS."
                 )
             break
 
 def validate_orderflow_and_heatmap_confirmation(direction, entry_spot, sl_dist, of_heat, decimals):
+    """High-conviction confirmation filter: Orderflow Delta + Deep 5000-Lvl Heatmap Walls."""
     if not ORDERFLOW_HEATMAP_FILTER_ENABLED or of_heat is None or not of_heat.get("available", False):
-        return True, 0, "4️⃣ <b>Orderflow & Heatmap:</b> Standby (SMC/ICT structure verified).", "OK"
+        return True, 0, "4️⃣ <b>Orderflow & Heatmap:</b> Standby (Price-action verified).", "OK"
 
     delta_pct = float(of_heat.get("delta_pct", 0.0))
     cvd_5_pct = float(of_heat.get("cvd_5_pct", 0.0))
@@ -1235,15 +1217,15 @@ def validate_orderflow_and_heatmap_confirmation(direction, entry_spot, sl_dist, 
     bonus = 0
     if direction == "BUY":
         if flow_ok:
-            heavy_bear_conflict = (delta_pct <= -12.0) and (cvd_5_pct <= -8.0) and (not of_heat.get("bullish_absorption", False))
-            if heavy_bear_conflict:
-                return False, 0, "", "ORDERFLOW_HEAVY_SELL_CONFLICT"
-            if delta_pct >= 5.0 or of_heat.get("bullish_absorption", False):
+            flow_aligned = (delta_pct > 0.0) or of_heat.get("bullish_absorption", False) or (cvd_5_pct >= 4.0)
+            if not flow_aligned:
+                return False, 0, "", "ORDERFLOW_BEARISH_CONFLICT"
+            if delta_pct >= 8.0 or of_heat.get("bullish_absorption", False):
                 bonus += 4
 
         if book_ok and ask_walls:
             for aw in ask_walls:
-                if aw["strength"] >= 0.85 and entry_spot < aw["price"] <= (entry_spot + sl_dist * 0.40):
+                if aw["strength"] >= 0.80 and entry_spot < aw["price"] <= (entry_spot + sl_dist * 0.45):
                     return False, 0, "", "HEATMAP_ASK_WALL_BLOCK"
             if book_imb >= 5.0:
                 bonus += 2
@@ -1258,15 +1240,15 @@ def validate_orderflow_and_heatmap_confirmation(direction, entry_spot, sl_dist, 
 
     else:
         if flow_ok:
-            heavy_bull_conflict = (delta_pct >= 12.0) and (cvd_5_pct >= 8.0) and (not of_heat.get("bearish_absorption", False))
-            if heavy_bull_conflict:
-                return False, 0, "", "ORDERFLOW_HEAVY_BUY_CONFLICT"
-            if delta_pct <= -5.0 or of_heat.get("bearish_absorption", False):
+            flow_aligned = (delta_pct < 0.0) or of_heat.get("bearish_absorption", False) or (cvd_5_pct <= -4.0)
+            if not flow_aligned:
+                return False, 0, "", "ORDERFLOW_BULLISH_CONFLICT"
+            if delta_pct <= -8.0 or of_heat.get("bearish_absorption", False):
                 bonus += 4
 
         if book_ok and bid_walls:
             for bw in bid_walls:
-                if bw["strength"] >= 0.85 and (entry_spot - sl_dist * 0.40) <= bw["price"] < entry_spot:
+                if bw["strength"] >= 0.80 and (entry_spot - sl_dist * 0.45) <= bw["price"] < entry_spot:
                     return False, 0, "", "HEATMAP_BID_WALL_BLOCK"
             if book_imb <= -5.0:
                 bonus += 2
@@ -1279,469 +1261,8 @@ def validate_orderflow_and_heatmap_confirmation(direction, entry_spot, sl_dist, 
         )
         return True, bonus, line, "OK"
 
-def extract_intraday_15m_liquidity_pools(df_15m, roadmap, decimals):
-    pools = []
-    for lv in roadmap["levels"]:
-        pools.append({
-            "name": lv["name"], "short": lv["short"],
-            "price": lv["price"], "type": lv["type"], "priority": 2
-        })
-
-    pools.append({"name": "Asian High", "short": "ASIA H", "price": roadmap["asian_high"], "type": "HIGH_POOL", "priority": 2})
-    pools.append({"name": "Asian Low",  "short": "ASIA L", "price": roadmap["asian_low"],  "type": "LOW_POOL",  "priority": 2})
-
-    closed_15m = df_15m.iloc[-30:-2] if len(df_15m) >= 34 else df_15m.iloc[:-2]
-    if len(closed_15m) >= 7:
-        h15 = closed_15m["High"].values.astype(float)
-        l15 = closed_15m["Low"].values.astype(float)
-        n15 = len(closed_15m)
-        sh_15, sl_15 = [], []
-        for i in range(2, n15 - 2):
-            if h15[i] >= max(h15[i - 2:i]) and h15[i] >= max(h15[i + 1:i + 3]):
-                sh_15.append(round(float(h15[i]), decimals))
-            if l15[i] <= min(l15[i - 2:i]) and l15[i] <= min(l15[i + 1:i + 3]):
-                sl_15.append(round(float(l15[i]), decimals))
-
-        for p in sh_15[-2:]:
-            pools.append({"name": "15M Internal Swing High", "short": "15M SH", "price": p, "type": "HIGH_POOL", "priority": 1})
-        for p in sl_15[-2:]:
-            pools.append({"name": "15M Internal Swing Low",  "short": "15M SL", "price": p, "type": "LOW_POOL",  "priority": 1})
-
-    return pools
-
-def find_recent_5m_fvg(closed_5m, direction, atr_5m, decimals, start_idx=0):
-    n = len(closed_5m)
-    if n < 5:
-        return None
-    min_gap = atr_5m * 0.14
-    best_fvg = None
-
-    for i in range(max(2, start_idx), n):
-        c_prev2 = closed_5m.iloc[i - 2]
-        c_mid   = closed_5m.iloc[i - 1]
-        c_curr  = closed_5m.iloc[i]
-
-        if direction == "BUY":
-            gap = float(c_curr["Low"]) - float(c_prev2["High"])
-            if gap >= min_gap and float(c_mid["Close"]) > float(c_mid["Open"]) and float(c_mid["Body_Ratio"]) >= 0.45:
-                best_fvg = {
-                    "idx": i,
-                    "top": round(float(c_curr["Low"]), decimals),
-                    "bot": round(float(c_prev2["High"]), decimals),
-                    "mid": round((float(c_curr["Low"]) + float(c_prev2["High"])) / 2.0, decimals)
-                }
-        else:
-            gap = float(c_prev2["Low"]) - float(c_curr["High"])
-            if gap >= min_gap and float(c_mid["Close"]) < float(c_mid["Open"]) and float(c_mid["Body_Ratio"]) >= 0.45:
-                best_fvg = {
-                    "idx": i,
-                    "top": round(float(c_prev2["Low"]), decimals),
-                    "bot": round(float(c_curr["High"]), decimals),
-                    "mid": round((float(c_prev2["Low"]) + float(c_curr["High"])) / 2.0, decimals)
-                }
-    return best_fvg
-
-def evaluate_ict_2022_model(pair_name, info, df_15m, df_5m, roadmap, live_spot, of_heat, ignore_locks=False):
-    dec = info["decimals"]
-    closed_5m = df_5m.iloc[-28:-1] if len(df_5m) >= 30 else df_5m.iloc[:-1]
-    if len(closed_5m) < 15:
-        return [], False, None
-
-    c0     = closed_5m.iloc[-1]
-    atr_5m = float(c0["ATR"])
-    if np.isnan(atr_5m) or atr_5m <= 0:
-        return [], False, None
-
-    h1_bias  = roadmap["h1_bias"]
-    m15_bias = roadmap["m15_bias"]
-    if h1_bias == "BULLISH":
-        allowed_dirs, bias_label = ["BUY"], h1_bias
-    elif h1_bias == "BEARISH":
-        allowed_dirs, bias_label = ["SELL"], h1_bias
-    else:
-        allowed_dirs = ["BUY"] if m15_bias == "BULLISH" else ["SELL"]
-        bias_label   = f"15M {m15_bias} (1H Range)"
-
-    pools = extract_intraday_15m_liquidity_pools(df_15m, roadmap, dec)
-    recent_10 = closed_5m.iloc[-10:]
-    n_c = len(closed_5m)
-
-    candidates = []
-    skipped_for_risk = False
-    last_of_reject = None
-
-    for lv in pools:
-        lvl_price, lvl_name, lvl_short, lvl_type = lv["price"], lv["name"], lv["short"], lv["type"]
-
-        if "BUY" in allowed_dirs and lvl_type == "LOW_POOL":
-            lows_r = recent_10["Low"].values.astype(float)
-            min_low_val = float(np.min(lows_r))
-            sweep_abs_idx = (n_c - len(recent_10)) + int(np.argmin(lows_r))
-
-            swept = (min_low_val <= lvl_price + atr_5m * 0.15) and (min_low_val >= lvl_price - atr_5m * 2.50) and (float(c0["Close"]) > lvl_price - atr_5m * 0.10)
-            if not swept or sweep_abs_idx >= (n_c - 1):
-                continue
-
-            pre_sweep_slice = closed_5m.iloc[max(0, sweep_abs_idx - 5):sweep_abs_idx + 1]
-            mss_level = float(pre_sweep_slice["High"].max())
-            post_sweep = closed_5m.iloc[sweep_abs_idx + 1:]
-
-            if not (post_sweep["Close"] > mss_level).any():
-                continue
-
-            fvg = find_recent_5m_fvg(closed_5m, "BUY", atr_5m, dec, start_idx=max(2, sweep_abs_idx + 1))
-            if fvg is None or float(post_sweep["Low"].min()) < min_low_val - atr_5m * 0.05:
-                continue
-
-            c0_o, c0_h, c0_l, c0_c = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
-            c0_br, c0_cp = float(c0["Body_Ratio"]), float(c0["Close_Pos"])
-
-            fvg_tapped = (
-                (fvg["idx"] < (n_c - 1)) and (c0_l <= fvg["top"] + atr_5m * 0.10) and
-                (c0_c >= fvg["bot"]) and (c0_c > c0_o) and
-                (c0_br >= 0.35 or c0_cp >= 0.58) and (live_spot >= fvg["bot"])
-            )
-            fvg_wait = (
-                (not fvg_tapped) and (fvg["idx"] >= (n_c - 3)) and
-                (live_spot > fvg["top"]) and ((live_spot - fvg["top"]) <= atr_5m * 1.45)
-            )
-            if not (fvg_tapped or fvg_wait):
-                continue
-
-            if fvg_tapped:
-                entry_spot, stage_type, trigger_mode = round(c0_c, dec), "CONFIRMED_BREAKOUT", "BREAKOUT"
-                mss_desc = f"5M MSS + FVG Tap Rejection ({format_price(fvg['bot'], dec)}–{format_price(fvg['top'], dec)})"
-            else:
-                entry_spot, stage_type, trigger_mode = round(fvg["top"], dec), "PRE_ALERT", "PULLBACK"
-                mss_desc = f"5M MSS + Fresh FVG Pullback Wait ({format_price(fvg['bot'], dec)}–{format_price(fvg['top'], dec)})"
-
-            invalidation_sl = round(min(min_low_val, fvg["bot"]) - (atr_5m * 0.25), dec)
-            sl_dist = round(abs(entry_spot - invalidation_sl), dec)
-            if sl_dist < info["min_sl_dist"]:
-                sl_dist = info["min_sl_dist"]
-                invalidation_sl = round(entry_spot - sl_dist, dec)
-
-            lot_size, planned_risk_usd, cost_usd = calculate_roadmap_position_size(pair_name, info, sl_dist, RISK_PER_TRADE_USD)
-            if lot_size is None or sl_dist > info["max_sl_dist"]:
-                skipped_for_risk = True
-                continue
-
-            of_ok, of_bonus, of_line, of_reason = validate_orderflow_and_heatmap_confirmation("BUY", entry_spot, sl_dist, of_heat, dec)
-            if (not ignore_locks) and (not of_ok):
-                last_of_reject = of_reason
-                continue
-
-            tp1_price = round(entry_spot + (sl_dist * BREAKEVEN_LOCK_R), dec)
-            tp2_price = round(entry_spot + (sl_dist * PRIMARY_RR_TARGET), dec)
-
-            candidates.append({
-                "model_name": "ICT 2022 (Sweep + MSS + FVG)",
-                "stage": stage_type, "trigger_mode": trigger_mode,
-                "direction": "BUY", "action": "BUY (LONG) 🟢",
-                "h1_bias": bias_label, "swept_level_name": f"{lvl_short} ({format_price(lvl_price, dec)})",
-                "swept_level_short": lvl_short, "swept_level_price": lvl_price,
-                "mss_confirmation": mss_desc, "short_tag": f"ICT 2022 · {lvl_short} Sweep + 5M FVG",
-                "setup_id": f"ICT2022_BUY_{lvl_short}_{fvg['top']}",
-                "entry_spot": entry_spot, "sl_price": invalidation_sl, "sl_dist": sl_dist,
-                "lock_level": tp1_price, "tp1_price": tp1_price, "tp2_price": tp2_price,
-                "tp2_dist": round(sl_dist * PRIMARY_RR_TARGET, dec),
-                "zone_top": fvg["top"], "zone_bot": fvg["bot"], "zone_label": "5M Bullish FVG",
-                "lot_size": lot_size, "planned_risk_usd": planned_risk_usd, "cost_usd": cost_usd,
-                "rr": PRIMARY_RR_TARGET, "score": (93 if fvg_tapped else 87) + lv["priority"] + of_bonus,
-                "why_text": (
-                    f"1️⃣ <b>Bias & Model:</b> <b>ICT 2022</b> aligned with <b>{bias_label}</b>.\n"
-                    f"2️⃣ <b>Liquidity Sweep:</b> Swept <b>{lvl_name} (<code>{format_price(lvl_price, dec)}</code>)</b>.\n"
-                    f"3️⃣ <b>5M MSS + FVG:</b> <b>{mss_desc}</b> · SL below sweep (<code>{format_price(invalidation_sl, dec)}</code>).\n"
-                    f"{of_line}"
-                )
-            })
-
-        if "SELL" in allowed_dirs and lvl_type == "HIGH_POOL":
-            highs_r = recent_10["High"].values.astype(float)
-            max_high_val = float(np.max(highs_r))
-            sweep_abs_idx = (n_c - len(recent_10)) + int(np.argmax(highs_r))
-
-            swept = (max_high_val >= lvl_price - atr_5m * 0.15) and (max_high_val <= lvl_price + atr_5m * 2.50) and (float(c0["Close"]) < lvl_price + atr_5m * 0.10)
-            if not swept or sweep_abs_idx >= (n_c - 1):
-                continue
-
-            pre_sweep_slice = closed_5m.iloc[max(0, sweep_abs_idx - 5):sweep_abs_idx + 1]
-            mss_level = float(pre_sweep_slice["Low"].min())
-            post_sweep = closed_5m.iloc[sweep_abs_idx + 1:]
-
-            if not (post_sweep["Close"] < mss_level).any():
-                continue
-
-            fvg = find_recent_5m_fvg(closed_5m, "SELL", atr_5m, dec, start_idx=max(2, sweep_abs_idx + 1))
-            if fvg is None or float(post_sweep["High"].max()) > max_high_val + atr_5m * 0.05:
-                continue
-
-            c0_o, c0_h, c0_l, c0_c = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
-            c0_br, c0_cp = float(c0["Body_Ratio"]), float(c0["Close_Pos"])
-
-            fvg_tapped = (
-                (fvg["idx"] < (n_c - 1)) and (c0_h >= fvg["bot"] - atr_5m * 0.10) and
-                (c0_c <= fvg["top"]) and (c0_c < c0_o) and
-                (c0_br >= 0.35 or c0_cp <= 0.42) and (live_spot <= fvg["top"])
-            )
-            fvg_wait = (
-                (not fvg_tapped) and (fvg["idx"] >= (n_c - 3)) and
-                (live_spot < fvg["bot"]) and ((fvg["bot"] - live_spot) <= atr_5m * 1.45)
-            )
-            if not (fvg_tapped or fvg_wait):
-                continue
-
-            if fvg_tapped:
-                entry_spot, stage_type, trigger_mode = round(c0_c, dec), "CONFIRMED_BREAKOUT", "BREAKOUT"
-                mss_desc = f"5M MSS + FVG Tap Rejection ({format_price(fvg['bot'], dec)}–{format_price(fvg['top'], dec)})"
-            else:
-                entry_spot, stage_type, trigger_mode = round(fvg["bot"], dec), "PRE_ALERT", "PULLBACK"
-                mss_desc = f"5M MSS + Fresh FVG Pullback Wait ({format_price(fvg['bot'], dec)}–{format_price(fvg['top'], dec)})"
-
-            invalidation_sl = round(max(max_high_val, fvg["top"]) + (atr_5m * 0.25), dec)
-            sl_dist = round(abs(invalidation_sl - entry_spot), dec)
-            if sl_dist < info["min_sl_dist"]:
-                sl_dist = info["min_sl_dist"]
-                invalidation_sl = round(entry_spot + sl_dist, dec)
-
-            lot_size, planned_risk_usd, cost_usd = calculate_roadmap_position_size(pair_name, info, sl_dist, RISK_PER_TRADE_USD)
-            if lot_size is None or sl_dist > info["max_sl_dist"]:
-                skipped_for_risk = True
-                continue
-
-            of_ok, of_bonus, of_line, of_reason = validate_orderflow_and_heatmap_confirmation("SELL", entry_spot, sl_dist, of_heat, dec)
-            if (not ignore_locks) and (not of_ok):
-                last_of_reject = of_reason
-                continue
-
-            tp1_price = round(entry_spot - (sl_dist * BREAKEVEN_LOCK_R), dec)
-            tp2_price = round(entry_spot - (sl_dist * PRIMARY_RR_TARGET), dec)
-
-            candidates.append({
-                "model_name": "ICT 2022 (Sweep + MSS + FVG)",
-                "stage": stage_type, "trigger_mode": trigger_mode,
-                "direction": "SELL", "action": "SELL (SHORT) 🔴",
-                "h1_bias": bias_label, "swept_level_name": f"{lvl_short} ({format_price(lvl_price, dec)})",
-                "swept_level_short": lvl_short, "swept_level_price": lvl_price,
-                "mss_confirmation": mss_desc, "short_tag": f"ICT 2022 · {lvl_short} Sweep + 5M FVG",
-                "setup_id": f"ICT2022_SELL_{lvl_short}_{fvg['bot']}",
-                "entry_spot": entry_spot, "sl_price": invalidation_sl, "sl_dist": sl_dist,
-                "lock_level": tp1_price, "tp1_price": tp1_price, "tp2_price": tp2_price,
-                "tp2_dist": round(sl_dist * PRIMARY_RR_TARGET, dec),
-                "zone_top": fvg["top"], "zone_bot": fvg["bot"], "zone_label": "5M Bearish FVG",
-                "lot_size": lot_size, "planned_risk_usd": planned_risk_usd, "cost_usd": cost_usd,
-                "rr": PRIMARY_RR_TARGET, "score": (93 if fvg_tapped else 87) + lv["priority"] + of_bonus,
-                "why_text": (
-                    f"1️⃣ <b>Bias & Model:</b> <b>ICT 2022</b> aligned with <b>{bias_label}</b>.\n"
-                    f"2️⃣ <b>Liquidity Sweep:</b> Swept <b>{lvl_name} (<code>{format_price(lvl_price, dec)}</code>)</b>.\n"
-                    f"3️⃣ <b>5M MSS + FVG:</b> <b>{mss_desc}</b> · SL above sweep (<code>{format_price(invalidation_sl, dec)}</code>).\n"
-                    f"{of_line}"
-                )
-            })
-
-    return candidates, skipped_for_risk, last_of_reject
-
-def evaluate_smc_bos_ote_model(pair_name, info, df_5m, roadmap, live_spot, of_heat, ignore_locks=False):
-    h1_bias, m15_bias = roadmap["h1_bias"], roadmap["m15_bias"]
-    if h1_bias not in ("BULLISH", "BEARISH") or h1_bias != m15_bias:
-        return [], False, None
-
-    dec = info["decimals"]
-    closed_5m = df_5m.iloc[-26:-1] if len(df_5m) >= 28 else df_5m.iloc[:-1]
-    if len(closed_5m) < 16:
-        return [], False, None
-
-    c0     = closed_5m.iloc[-1]
-    atr_5m = float(c0["ATR"])
-    if np.isnan(atr_5m) or atr_5m <= 0:
-        return [], False, None
-
-    c0_o, c0_h, c0_l, c0_c = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
-    c0_br, c0_cp = float(c0["Body_Ratio"]), float(c0["Close_Pos"])
-
-    candidates = []
-    skipped_for_risk = False
-    last_of_reject = None
-
-    leg_window = closed_5m.iloc[-18:-1]
-    highs_w = leg_window["High"].values.astype(float)
-    lows_w  = leg_window["Low"].values.astype(float)
-
-    if h1_bias == "BULLISH":
-        low_pos = int(np.argmin(lows_w))
-        if low_pos >= len(highs_w) - 2:
-            return [], False, None
-        high_pos = low_pos + int(np.argmax(highs_w[low_pos:]))
-        leg_low, leg_high = float(lows_w[low_pos]), float(highs_w[high_pos])
-        leg_span = leg_high - leg_low
-
-        prior_slice = closed_5m.iloc[:max(3, len(closed_5m) - 18 + low_pos)]
-        if prior_slice.empty or leg_span < (atr_5m * 2.20):
-            return [], False, None
-        prior_high = float(prior_slice["High"].tail(8).max())
-        if leg_high <= prior_high:
-            return [], False, None
-
-        ote_top = round(leg_high - (leg_span * 0.50), dec)
-        ote_bot = round(leg_high - (leg_span * 0.79), dec)
-        ote_mid = round(leg_high - (leg_span * 0.62), dec)
-
-        ob_top, ob_bot, zone_lbl = ote_top, ote_bot, "5M OTE Discount (50–79%)"
-        for k in range(max(0, low_pos - 2), min(len(leg_window), low_pos + 2)):
-            bar_k = leg_window.iloc[k]
-            if float(bar_k["Close"]) < float(bar_k["Open"]):
-                ob_top, ob_bot = round(float(bar_k["High"]), dec), round(float(bar_k["Low"]), dec)
-                zone_lbl = "5M OTE + Bullish OB"
-                break
-
-        z_top, z_bot = max(ote_top, ob_top), min(ote_bot, ob_bot)
-
-        tapped = (
-            (c0_l <= z_top + atr_5m * 0.08) and (c0_l >= leg_low - atr_5m * 0.15) and
-            (c0_c >= z_bot) and (c0_c > c0_o) and (c0_br >= 0.42) and (c0_cp >= 0.60) and (live_spot > leg_low)
-        )
-        approaching = (
-            (not tapped) and (high_pos >= len(highs_w) - 5) and
-            (live_spot > ote_top) and ((live_spot - ote_top) <= atr_5m * 1.15)
-        )
-
-        if tapped or approaching:
-            if tapped:
-                entry_spot, stage_type, trigger_mode = round(c0_c, dec), "CONFIRMED_BREAKOUT", "BREAKOUT"
-                conf_desc = f"5M {zone_lbl} Bullish Rejection"
-            else:
-                entry_spot, stage_type, trigger_mode = round(ote_mid, dec), "PRE_ALERT", "PULLBACK"
-                conf_desc = f"5M {zone_lbl} Pullback Wait (62% OTE)"
-
-            invalidation_sl = round(leg_low - (atr_5m * 0.25), dec)
-            sl_dist = round(abs(entry_spot - invalidation_sl), dec)
-            if sl_dist < info["min_sl_dist"]:
-                sl_dist = info["min_sl_dist"]
-                invalidation_sl = round(entry_spot - sl_dist, dec)
-
-            lot_size, planned_risk_usd, cost_usd = calculate_roadmap_position_size(pair_name, info, sl_dist, RISK_PER_TRADE_USD)
-            if lot_size is None or sl_dist > info["max_sl_dist"]:
-                skipped_for_risk = True
-            else:
-                of_ok, of_bonus, of_line, of_reason = validate_orderflow_and_heatmap_confirmation("BUY", entry_spot, sl_dist, of_heat, dec)
-                if (not ignore_locks) and (not of_ok):
-                    last_of_reject = of_reason
-                else:
-                    tp1_price = round(entry_spot + (sl_dist * BREAKEVEN_LOCK_R), dec)
-                    tp2_price = round(entry_spot + (sl_dist * PRIMARY_RR_TARGET), dec)
-
-                    candidates.append({
-                        "model_name": "SMC BOS + OTE Pullback",
-                        "stage": stage_type, "trigger_mode": trigger_mode,
-                        "direction": "BUY", "action": "BUY (LONG) 🟢",
-                        "h1_bias": f"{h1_bias} (1H+15M Aligned)",
-                        "swept_level_name": f"BOS > {format_price(prior_high, dec)} · OTE {format_price(ote_mid, dec)}",
-                        "swept_level_short": "BOS+OTE", "swept_level_price": ote_mid,
-                        "mss_confirmation": conf_desc, "short_tag": f"SMC BOS + {zone_lbl}",
-                        "setup_id": f"SMC_OTE_BUY_{round(leg_low, 1)}_{round(leg_high, 1)}",
-                        "entry_spot": entry_spot, "sl_price": invalidation_sl, "sl_dist": sl_dist,
-                        "lock_level": tp1_price, "tp1_price": tp1_price, "tp2_price": tp2_price,
-                        "tp2_dist": round(sl_dist * PRIMARY_RR_TARGET, dec),
-                        "zone_top": z_top, "zone_bot": z_bot, "zone_label": zone_lbl,
-                        "lot_size": lot_size, "planned_risk_usd": planned_risk_usd, "cost_usd": cost_usd,
-                        "rr": PRIMARY_RR_TARGET, "score": (90 if tapped else 84) + of_bonus,
-                        "why_text": (
-                            f"1️⃣ <b>Trend & Model:</b> <b>SMC BOS + OTE</b> (1H + 15M <b>BULLISH</b>).\n"
-                            f"2️⃣ <b>Impulse BOS:</b> Broke structure above <code>{format_price(prior_high, dec)}</code> to <code>{format_price(leg_high, dec)}</code>.\n"
-                            f"3️⃣ <b>Discount Entry:</b> <b>{conf_desc}</b> · SL below swing low (<code>{format_price(invalidation_sl, dec)}</code>).\n"
-                            f"{of_line}"
-                        )
-                    })
-
-    else:
-        high_pos = int(np.argmax(highs_w))
-        if high_pos >= len(lows_w) - 2:
-            return [], False, None
-        low_pos = high_pos + int(np.argmin(lows_w[high_pos:]))
-        leg_high, leg_low = float(highs_w[high_pos]), float(lows_w[low_pos])
-        leg_span = leg_high - leg_low
-
-        prior_slice = closed_5m.iloc[:max(3, len(closed_5m) - 18 + high_pos)]
-        if prior_slice.empty or leg_span < (atr_5m * 2.20):
-            return [], False, None
-        prior_low = float(prior_slice["Low"].tail(8).min())
-        if leg_low >= prior_low:
-            return [], False, None
-
-        ote_bot = round(leg_low + (leg_span * 0.50), dec)
-        ote_top = round(leg_low + (leg_span * 0.79), dec)
-        ote_mid = round(leg_low + (leg_span * 0.62), dec)
-
-        ob_top, ob_bot, zone_lbl = ote_top, ote_bot, "5M OTE Premium (50–79%)"
-        for k in range(max(0, high_pos - 2), min(len(leg_window), high_pos + 2)):
-            bar_k = leg_window.iloc[k]
-            if float(bar_k["Close"]) > float(bar_k["Open"]):
-                ob_top, ob_bot = round(float(bar_k["High"]), dec), round(float(bar_k["Low"]), dec)
-                zone_lbl = "5M OTE + Bearish OB"
-                break
-
-        z_top, z_bot = max(ote_top, ob_top), min(ote_bot, ob_bot)
-
-        tapped = (
-            (c0_h >= z_bot - atr_5m * 0.08) and (c0_h <= leg_high + atr_5m * 0.15) and
-            (c0_c <= z_top) and (c0_c < c0_o) and (c0_br >= 0.42) and (c0_cp <= 0.40) and (live_spot < leg_high)
-        )
-        approaching = (
-            (not tapped) and (low_pos >= len(lows_w) - 5) and
-            (live_spot < ote_bot) and ((ote_bot - live_spot) <= atr_5m * 1.15)
-        )
-
-        if tapped or approaching:
-            if tapped:
-                entry_spot, stage_type, trigger_mode = round(c0_c, dec), "CONFIRMED_BREAKOUT", "BREAKOUT"
-                conf_desc = f"5M {zone_lbl} Bearish Rejection"
-            else:
-                entry_spot, stage_type, trigger_mode = round(ote_mid, dec), "PRE_ALERT", "PULLBACK"
-                conf_desc = f"5M {zone_lbl} Pullback Wait (62% OTE)"
-
-            invalidation_sl = round(leg_high + (atr_5m * 0.25), dec)
-            sl_dist = round(abs(invalidation_sl - entry_spot), dec)
-            if sl_dist < info["min_sl_dist"]:
-                sl_dist = info["min_sl_dist"]
-                invalidation_sl = round(entry_spot + sl_dist, dec)
-
-            lot_size, planned_risk_usd, cost_usd = calculate_roadmap_position_size(pair_name, info, sl_dist, RISK_PER_TRADE_USD)
-            if lot_size is None or sl_dist > info["max_sl_dist"]:
-                skipped_for_risk = True
-            else:
-                of_ok, of_bonus, of_line, of_reason = validate_orderflow_and_heatmap_confirmation("SELL", entry_spot, sl_dist, of_heat, dec)
-                if (not ignore_locks) and (not of_ok):
-                    last_of_reject = of_reason
-                else:
-                    tp1_price = round(entry_spot - (sl_dist * BREAKEVEN_LOCK_R), dec)
-                    tp2_price = round(entry_spot - (sl_dist * PRIMARY_RR_TARGET), dec)
-
-                    candidates.append({
-                        "model_name": "SMC BOS + OTE Pullback",
-                        "stage": stage_type, "trigger_mode": trigger_mode,
-                        "direction": "SELL", "action": "SELL (SHORT) 🔴",
-                        "h1_bias": f"{h1_bias} (1H+15M Aligned)",
-                        "swept_level_name": f"BOS < {format_price(prior_low, dec)} · OTE {format_price(ote_mid, dec)}",
-                        "swept_level_short": "BOS+OTE", "swept_level_price": ote_mid,
-                        "mss_confirmation": conf_desc, "short_tag": f"SMC BOS + {zone_lbl}",
-                        "setup_id": f"SMC_OTE_SELL_{round(leg_low, 1)}_{round(leg_high, 1)}",
-                        "entry_spot": entry_spot, "sl_price": invalidation_sl, "sl_dist": sl_dist,
-                        "lock_level": tp1_price, "tp1_price": tp1_price, "tp2_price": tp2_price,
-                        "tp2_dist": round(sl_dist * PRIMARY_RR_TARGET, dec),
-                        "zone_top": z_top, "zone_bot": z_bot, "zone_label": zone_lbl,
-                        "lot_size": lot_size, "planned_risk_usd": planned_risk_usd, "cost_usd": cost_usd,
-                        "rr": PRIMARY_RR_TARGET, "score": (90 if tapped else 84) + of_bonus,
-                        "why_text": (
-                            f"1️⃣ <b>Trend & Model:</b> <b>SMC BOS + OTE</b> (1H + 15M <b>BEARISH</b>).\n"
-                            f"2️⃣ <b>Impulse BOS:</b> Broke structure below <code>{format_price(prior_low, dec)}</code> to <code>{format_price(leg_low, dec)}</code>.\n"
-                            f"3️⃣ <b>Premium Entry:</b> <b>{conf_desc}</b> · SL above swing high (<code>{format_price(invalidation_sl, dec)}</code>).\n"
-                            f"{of_line}"
-                        )
-                    })
-
-    return candidates, skipped_for_risk, last_of_reject
-
-def evaluate_smc_ict_combo_setup(pair_name, info, df_1h, df_15m, df_5m, live_spot, ignore_locks=False, return_skip_reason=False, of_heat=None):
+def evaluate_roadmap_sweep_mss_setup(pair_name, info, df_1h, df_15m, df_5m, live_spot, ignore_locks=False, return_skip_reason=False, of_heat=None):
+    """Strategy 1 Only: 1H Trend + 15M Key Level Sweep + 5M MSS + Orderflow/Heatmap."""
     if not ignore_locks:
         sess_ok, _, _, _ = get_active_sessions_info(info.get("is_crypto", False))
         if not sess_ok:
@@ -1755,31 +1276,221 @@ def evaluate_smc_ict_combo_setup(pair_name, info, df_1h, df_15m, df_5m, live_spo
         if get_utc_now() < pair_cooldown_until.get(pair_name, datetime.min.replace(tzinfo=timezone.utc)):
             return (None, "COOLDOWN") if return_skip_reason else None
 
-    m5_c0  = df_5m.iloc[-2]
-    atr_5m = float(m5_c0["ATR"])
-    rng_5  = float(m5_c0["Range"])
+    m5_c0   = df_5m.iloc[-2]
+    atr_5m  = float(m5_c0["ATR"])
+    body_r  = float(m5_c0["Body_Ratio"])
+    close_p = float(m5_c0["Close_Pos"])
+    rng_5   = float(m5_c0["Range"])
+
     if np.isnan(atr_5m) or atr_5m <= 0:
         return (None, "INVALID_ATR") if return_skip_reason else None
-    if rng_5 > (atr_5m * 2.20):
+    if body_r < 0.40:
+        return (None, "WEAK_BODY") if return_skip_reason else None
+    if rng_5 > (atr_5m * 1.85):
         return (None, "EXTENDED_CLIMAX_CANDLE") if return_skip_reason else None
 
     dec     = info["decimals"]
     roadmap = extract_roadmap_session_levels_and_1h_bias(
         df_1h, df_15m, live_spot, dec, is_crypto=info.get("is_crypto", False)
     )
+    h1_bias = roadmap["h1_bias"]
+    levels  = roadmap["levels"]
 
     if not ignore_locks:
         check_sweep_proximity_radar(pair_name, info, roadmap, live_spot, atr_5m)
 
+    if h1_bias == "RANGING":
+        return (None, "1H_RANGING_CHOPPY") if return_skip_reason else None
+
     if of_heat is None and ORDERFLOW_HEATMAP_FILTER_ENABLED:
         of_heat = get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot)
 
-    cands_a, risk_a, rej_a = evaluate_ict_2022_model(pair_name, info, df_15m, df_5m, roadmap, live_spot, of_heat, ignore_locks=ignore_locks)
-    cands_b, risk_b, rej_b = evaluate_smc_bos_ote_model(pair_name, info, df_5m, roadmap, live_spot, of_heat, ignore_locks=ignore_locks)
+    m15_recent = df_15m.iloc[-6:-1] if len(df_15m) >= 7 else df_15m.iloc[-5:]
+    m15_c0     = df_15m.iloc[-2] if len(df_15m) >= 2 else df_15m.iloc[-1]
 
-    candidates = cands_a + cands_b
+    m5_c1 = df_5m.iloc[-3]
+    m5_c2 = df_5m.iloc[-4]
+    m5_c3 = df_5m.iloc[-5]
+
+    p_close = float(m5_c0["Close"])
+    p_open  = float(m5_c0["Open"])
+
+    candidates = []
+    skipped_for_risk = False
+    last_of_reject = None
+    spread_cost_now = get_dynamic_spread_cost(info)
+    buf_5m = round(max(atr_5m * 0.12, spread_cost_now * 0.5), dec)
+
+    for lv in levels:
+        lvl_price = lv["price"]
+        lvl_name  = lv["name"]
+        lvl_short = lv["short"]
+        lvl_type  = lv["type"]
+
+        if h1_bias == "BULLISH" and lvl_type == "LOW_POOL":
+            m15_min_low    = float(m15_recent["Low"].min())
+            m15_last_close = float(m15_c0["Close"])
+            swept_on_15m   = (m15_min_low <= lvl_price + atr_5m * 0.25) and (m15_min_low >= lvl_price - atr_5m * 2.20) and (m15_last_close >= lvl_price - atr_5m * 0.10)
+
+            if swept_on_15m:
+                mss_neck_high = max(float(m5_c1["High"]), float(m5_c2["High"]), float(m5_c3["High"]))
+                sweep_low_5m  = min(float(df_5m.iloc[-8:-1]["Low"].min()), m15_min_low)
+
+                mss_body_confirmed = (
+                    (p_close > mss_neck_high) and (p_close > p_open) and
+                    (body_r >= 0.45) and (close_p >= 0.62) and (live_spot >= lvl_price)
+                )
+                mss_pre_forming = (
+                    (not mss_body_confirmed) and (p_close > lvl_price) and (p_close > p_open) and
+                    (body_r >= 0.40) and ((mss_neck_high + buf_5m - p_close) <= atr_5m * 0.85) and
+                    (live_spot < mss_neck_high + buf_5m)
+                )
+
+                if mss_body_confirmed or mss_pre_forming:
+                    if mss_body_confirmed:
+                        entry_spot = round(p_close, dec)
+                        mss_desc   = "5M Bullish MSS Body Close"
+                        stage_type = "CONFIRMED_BREAKOUT"
+                    else:
+                        entry_spot = round(mss_neck_high + buf_5m, dec)
+                        mss_desc   = "5M Bullish MSS Trigger Forming"
+                        stage_type = "PRE_ALERT"
+
+                    invalidation_sl = round(min(sweep_low_5m, lvl_price) - (atr_5m * 0.22), dec)
+                    sl_dist         = round(abs(entry_spot - invalidation_sl), dec)
+
+                    if sl_dist < info["min_sl_dist"]:
+                        sl_dist = info["min_sl_dist"]
+                        invalidation_sl = round(entry_spot - sl_dist, dec)
+
+                    lot_size, planned_risk_usd, cost_usd = calculate_roadmap_position_size(pair_name, info, sl_dist, RISK_PER_TRADE_USD)
+                    if lot_size is None or sl_dist > info["max_sl_dist"]:
+                        skipped_for_risk = True
+                    else:
+                        of_ok, of_bonus, of_line, of_reason = validate_orderflow_and_heatmap_confirmation(
+                            "BUY", entry_spot, sl_dist, of_heat, dec
+                        )
+                        if (not ignore_locks) and (not of_ok):
+                            last_of_reject = of_reason
+                            continue
+
+                        tp1_price = round(entry_spot + (sl_dist * BREAKEVEN_LOCK_R), dec)
+                        tp2_price = round(entry_spot + (sl_dist * PRIMARY_RR_TARGET), dec)
+
+                        candidates.append({
+                            "stage": stage_type,
+                            "direction": "BUY",
+                            "action": "BUY (LONG) 🟢",
+                            "h1_bias": h1_bias,
+                            "swept_level_name": f"{lvl_short} ({format_price(lvl_price, dec)})",
+                            "swept_level_short": lvl_short,
+                            "swept_level_price": lvl_price,
+                            "mss_confirmation": mss_desc,
+                            "short_tag": f"{lvl_short} Sweep + {mss_desc}",
+                            "setup_id": f"BUY_{lvl_short}_{lvl_price}",
+                            "entry_spot": entry_spot,
+                            "sl_price": invalidation_sl,
+                            "sl_dist": sl_dist,
+                            "lock_level": tp1_price,
+                            "tp1_price": tp1_price,
+                            "tp2_price": tp2_price,
+                            "tp2_dist": round(sl_dist * PRIMARY_RR_TARGET, dec),
+                            "lot_size": lot_size,
+                            "planned_risk_usd": planned_risk_usd,
+                            "cost_usd": cost_usd,
+                            "rr": PRIMARY_RR_TARGET,
+                            "score": (90 if mss_body_confirmed else 84) + of_bonus,
+                            "why_text": (
+                                f"1️⃣ <b>1H Context:</b> <b>{h1_bias}</b> structure aligned.\n"
+                                f"2️⃣ <b>15M Level Sweep:</b> Swept <b>{lvl_name} (<code>{format_price(lvl_price, dec)}</code>)</b> and closed back above.\n"
+                                f"3️⃣ <b>5M Confirmation:</b> <b>{mss_desc}</b> with SL below sweep low (<code>{format_price(invalidation_sl, dec)}</code>).\n"
+                                f"{of_line}"
+                            )
+                        })
+
+        if h1_bias == "BEARISH" and lvl_type == "HIGH_POOL":
+            m15_max_high   = float(m15_recent["High"].max())
+            m15_last_close = float(m15_c0["Close"])
+            swept_on_15m   = (m15_max_high >= lvl_price - atr_5m * 0.25) and (m15_max_high <= lvl_price + atr_5m * 2.20) and (m15_last_close <= lvl_price + atr_5m * 0.10)
+
+            if swept_on_15m:
+                mss_neck_low  = min(float(m5_c1["Low"]), float(m5_c2["Low"]), float(m5_c3["Low"]))
+                sweep_high_5m = max(float(df_5m.iloc[-8:-1]["High"].max()), m15_max_high)
+
+                mss_body_confirmed = (
+                    (p_close < mss_neck_low) and (p_close < p_open) and
+                    (body_r >= 0.45) and (close_p <= 0.38) and (live_spot <= lvl_price)
+                )
+                mss_pre_forming = (
+                    (not mss_body_confirmed) and (p_close < lvl_price) and (p_close < p_open) and
+                    (body_r >= 0.40) and ((p_close - (mss_neck_low - buf_5m)) <= atr_5m * 0.85) and
+                    (live_spot > mss_neck_low - buf_5m)
+                )
+
+                if mss_body_confirmed or mss_pre_forming:
+                    if mss_body_confirmed:
+                        entry_spot = round(p_close, dec)
+                        mss_desc   = "5M Bearish MSS Body Close"
+                        stage_type = "CONFIRMED_BREAKOUT"
+                    else:
+                        entry_spot = round(mss_neck_low - buf_5m, dec)
+                        mss_desc   = "5M Bearish MSS Trigger Forming"
+                        stage_type = "PRE_ALERT"
+
+                    invalidation_sl = round(max(sweep_high_5m, lvl_price) + (atr_5m * 0.22), dec)
+                    sl_dist         = round(abs(invalidation_sl - entry_spot), dec)
+
+                    if sl_dist < info["min_sl_dist"]:
+                        sl_dist = info["min_sl_dist"]
+                        invalidation_sl = round(entry_spot + sl_dist, dec)
+
+                    lot_size, planned_risk_usd, cost_usd = calculate_roadmap_position_size(pair_name, info, sl_dist, RISK_PER_TRADE_USD)
+                    if lot_size is None or sl_dist > info["max_sl_dist"]:
+                        skipped_for_risk = True
+                    else:
+                        of_ok, of_bonus, of_line, of_reason = validate_orderflow_and_heatmap_confirmation(
+                            "SELL", entry_spot, sl_dist, of_heat, dec
+                        )
+                        if (not ignore_locks) and (not of_ok):
+                            last_of_reject = of_reason
+                            continue
+
+                        tp1_price = round(entry_spot - (sl_dist * BREAKEVEN_LOCK_R), dec)
+                        tp2_price = round(entry_spot - (sl_dist * PRIMARY_RR_TARGET), dec)
+
+                        candidates.append({
+                            "stage": stage_type,
+                            "direction": "SELL",
+                            "action": "SELL (SHORT) 🔴",
+                            "h1_bias": h1_bias,
+                            "swept_level_name": f"{lvl_short} ({format_price(lvl_price, dec)})",
+                            "swept_level_short": lvl_short,
+                            "swept_level_price": lvl_price,
+                            "mss_confirmation": mss_desc,
+                            "short_tag": f"{lvl_short} Sweep + {mss_desc}",
+                            "setup_id": f"SELL_{lvl_short}_{lvl_price}",
+                            "entry_spot": entry_spot,
+                            "sl_price": invalidation_sl,
+                            "sl_dist": sl_dist,
+                            "lock_level": tp1_price,
+                            "tp1_price": tp1_price,
+                            "tp2_price": tp2_price,
+                            "tp2_dist": round(sl_dist * PRIMARY_RR_TARGET, dec),
+                            "lot_size": lot_size,
+                            "planned_risk_usd": planned_risk_usd,
+                            "cost_usd": cost_usd,
+                            "rr": PRIMARY_RR_TARGET,
+                            "score": (90 if mss_body_confirmed else 84) + of_bonus,
+                            "why_text": (
+                                f"1️⃣ <b>1H Context:</b> <b>{h1_bias}</b> structure aligned.\n"
+                                f"2️⃣ <b>15M Level Sweep:</b> Swept <b>{lvl_name} (<code>{format_price(lvl_price, dec)}</code>)</b> and closed back below.\n"
+                                f"3️⃣ <b>5M Confirmation:</b> <b>{mss_desc}</b> with SL above sweep high (<code>{format_price(invalidation_sl, dec)}</code>).\n"
+                                f"{of_line}"
+                            )
+                        })
+
     if not candidates:
-        reason = (rej_a or rej_b) if (rej_a or rej_b) else ("SKIPPED_SL_EXCEEDS_12_50_RISK" if (risk_a or risk_b) else "NO_SETUP")
+        reason = last_of_reject if last_of_reject else ("SKIPPED_SL_EXCEEDS_100_RISK" if skipped_for_risk else "NO_SETUP")
         return (None, reason) if return_skip_reason else None
 
     candidates.sort(key=lambda x: (1 if x["stage"] == "CONFIRMED_BREAKOUT" else 0, x["score"]), reverse=True)
@@ -1876,7 +1587,7 @@ def compute_day_wise_breakdown(trades_list):
     return {"days": day_stats, "best_day": best_day, "worst_day": worst_day}
 
 # =====================================================================
-# 9. CHARTS (1H HTF PREVIEW + 5M EXECUTION) & TELEGRAM REPORTS
+# 9. CHARTS (1H HTF + DEEP HEATMAP & ORDERFLOW) & TELEGRAM REPORTS
 # =====================================================================
 def generate_visual_backtest_report_chart(combined_stats, xau_stats, btc_stats, day_breakdown):
     try:
@@ -1892,7 +1603,7 @@ def generate_visual_backtest_report_chart(combined_stats, xau_stats, btc_stats, 
             ax1.spines[sp].set_visible(False)
 
         ax1.axhline(STARTING_CAPITAL_USD, color="#64748b", linestyle="--", linewidth=1.0, label="Start Balance ($5,000)")
-        ax1.axhline(STARTING_CAPITAL_USD - MAX_DRAWDOWN_REVIEW_USD, color="#f23645", linestyle=":", linewidth=1.1, label="2% Review Stop ($4,900)")
+        ax1.axhline(STARTING_CAPITAL_USD - MAX_DRAWDOWN_REVIEW_USD, color="#f23645", linestyle=":", linewidth=1.1, label=f"Review Stop (${STARTING_CAPITAL_USD - MAX_DRAWDOWN_REVIEW_USD:,.0f})")
 
         line_col = "#089981" if combined_stats["net_pnl_usd"] >= 0 else "#f23645"
         ax1.plot(x_idx, eq_curve, color=line_col, linewidth=2.2, zorder=4)
@@ -1900,7 +1611,7 @@ def generate_visual_backtest_report_chart(combined_stats, xau_stats, btc_stats, 
         ax1.fill_between(x_idx, STARTING_CAPITAL_USD, eq_curve, where=(np.array(eq_curve) < STARTING_CAPITAL_USD), facecolor="#f23645", alpha=0.12)
 
         ax1.set_title(
-            f"$5,000 Live Forward-Test Equity Curve (0-Start | Trades: {combined_stats['total']} | Final: ${combined_stats['final_equity']:,.2f} | Net: ${combined_stats['net_pnl_usd']:+.2f})",
+            f"Live Forward-Test Equity Curve (0-Start | Trades: {combined_stats['total']} | Final: ${combined_stats['final_equity']:,.2f} | Net: ${combined_stats['net_pnl_usd']:+.2f})",
             fontsize=10.0, fontweight="bold", color="#131722", pad=8
         )
         ax1.set_ylabel("Equity ($ USD)", fontsize=8.6, fontweight="bold", color="#131722")
@@ -2031,9 +1742,7 @@ def draw_tradingview_arrow(ax, x_pos, y_pos, y_span, is_up=True):
 def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=None, of_heat=None):
     try:
         is_btc = info.get("is_crypto", False)
-        is_trade_view = active_trade is not None
-
-        sub = df_5m.iloc[-54:].copy() if is_trade_view else df_1h.iloc[-64:].copy()
+        sub = df_1h.iloc[-64:].copy()
         if sub.empty or len(sub) < 20:
             return None
 
@@ -2058,8 +1767,7 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
         ax.spines["right"].set_color("#e0e3eb")
         ax.spines["bottom"].set_color("#e0e3eb")
 
-        wm_txt = f"{mt5_sym} · SMC/ICT 5M" if is_trade_view else f"{mt5_sym} · MT5 1H HTF"
-        ax.text(0.45, 0.50, wm_txt, transform=ax.transAxes, fontsize=28, fontweight="bold",
+        ax.text(0.45, 0.50, f"{mt5_sym} · MT5 1H HTF", transform=ax.transAxes, fontsize=28, fontweight="bold",
                 color="#131722", alpha=0.07, ha="center", va="center", zorder=1)
 
         opens  = sub["Open"].values.astype(float)
@@ -2070,30 +1778,25 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
         c_min, c_max = float(np.min(lows)), float(np.max(highs))
         c_span = max(c_max - c_min, float(sub.iloc[-2]["ATR"]) * 4.0)
 
-        if is_trade_view:
-            visible_levels = [lv for lv in levels if (c_min - c_span * 0.25) <= lv["price"] <= (c_max + c_span * 0.25)]
-        else:
-            visible_levels = [lv for lv in levels if (c_min - c_span * 0.30) <= lv["price"] <= (c_max + c_span * 0.30)]
-            above_lvs = [lv for lv in levels if lv["price"] >= live_spot]
-            below_lvs = [lv for lv in levels if lv["price"] < live_spot]
-            if above_lvs:
-                near_hi = min(above_lvs, key=lambda l: abs(l["price"] - live_spot))
-                if near_hi not in visible_levels:
-                    visible_levels.append(near_hi)
-            if below_lvs:
-                near_lo = min(below_lvs, key=lambda l: abs(l["price"] - live_spot))
-                if near_lo not in visible_levels:
-                    visible_levels.append(near_lo)
-            if not visible_levels and levels:
-                visible_levels = [min(levels, key=lambda l: abs(l["price"] - live_spot))]
+        visible_levels = [lv for lv in levels if (c_min - c_span * 0.30) <= lv["price"] <= (c_max + c_span * 0.30)]
+        above_lvs = [lv for lv in levels if lv["price"] >= live_spot]
+        below_lvs = [lv for lv in levels if lv["price"] < live_spot]
+        if above_lvs:
+            near_hi = min(above_lvs, key=lambda l: abs(l["price"] - live_spot))
+            if near_hi not in visible_levels:
+                visible_levels.append(near_hi)
+        if below_lvs:
+            near_lo = min(below_lvs, key=lambda l: abs(l["price"] - live_spot))
+            if near_lo not in visible_levels:
+                visible_levels.append(near_lo)
+        if not visible_levels and levels:
+            visible_levels = [min(levels, key=lambda l: abs(l["price"] - live_spot))]
 
         all_y = list(highs) + list(lows) + [live_spot]
         for lv in visible_levels:
             all_y.extend([lv["top"], lv["bot"]])
-        if is_trade_view:
+        if active_trade is not None:
             all_y.extend([active_trade["entry_spot"], active_trade["sl_price"], active_trade["tp2_price"]])
-            if "zone_top" in active_trade and "zone_bot" in active_trade:
-                all_y.extend([active_trade["zone_top"], active_trade["zone_bot"]])
 
         y_min, y_max = float(np.nanmin(all_y)), float(np.nanmax(all_y))
         total_span   = max(y_max - y_min, 1e-6)
@@ -2152,18 +1855,7 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
         live_col = "#089981" if closes[-1] >= opens[-1] else "#f23645"
         ax.axhline(live_spot, color=live_col, linewidth=0.85, linestyle=":", alpha=0.85, zorder=5)
 
-        if is_trade_view:
-            if "zone_top" in active_trade and "zone_bot" in active_trade:
-                zt, zb = active_trade["zone_top"], active_trade["zone_bot"]
-                z_col = "#10b981" if active_trade["direction"] == "BUY" else "#ef4444"
-                ax.add_patch(mpatches.Rectangle((max(2, n_bars - 14), zb), right_edge_idx - max(2, n_bars - 14),
-                                                max(zt - zb, total_span * 0.008), facecolor=z_col, alpha=0.14,
-                                                edgecolor=z_col, linewidth=0.8, linestyle="--", zorder=3))
-                ax.text(max(3, n_bars - 13), zt + total_span * 0.004, f" {active_trade.get('zone_label', 'FVG / OTE Zone')} ",
-                        fontsize=7.0, fontweight="bold", color=z_col, ha="left", va="bottom",
-                        bbox=dict(boxstyle="round,pad=0.12", facecolor="#ffffff", edgecolor=z_col, alpha=0.90, linewidth=0.6),
-                        clip_on=True, zorder=7)
-
+        if active_trade is not None:
             ent_p, sl_p, tp1_p, tp2_p = active_trade["entry_spot"], active_trade["sl_price"], active_trade["tp1_price"], active_trade["tp2_price"]
             p_x0, p_w = n_bars - 1, 18
 
@@ -2178,7 +1870,7 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
             is_buy_dir = active_trade["direction"] == "BUY"
             draw_tradingview_arrow(ax, p_x0 + 2.0, ent_p + (total_span * 0.005 if is_buy_dir else -total_span * 0.005), total_span, is_up=is_buy_dir)
 
-            stage_prefix = "ENTER NOW @" if active_trade.get("stage") == "CONFIRMED_BREAKOUT" else "PULLBACK ENTRY @"
+            stage_prefix = "ENTER NOW @" if active_trade.get("stage") == "CONFIRMED_BREAKOUT" else "ENTRY SPOT @"
             ax.text(p_x0 + (p_w * 0.52), ent_p, f" 🎯 {stage_prefix} {format_price(ent_p, dec)} (1:2 RR) ",
                     fontsize=7.3, fontweight="bold", color="#ffffff", ha="center", va="center",
                     bbox=dict(boxstyle="round,pad=0.22", facecolor="#1d4ed8", edgecolor="#1e3a8a", linewidth=0.8),
@@ -2195,7 +1887,7 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
         ax.set_yticks(y_ticks)
         ax.set_yticklabels([format_tv_comma_price(yt, dec) for yt in y_ticks], fontsize=8.6, color="#131722")
 
-        if is_trade_view:
+        if active_trade is not None:
             for t_y, t_lbl, t_bg in [
                 (active_trade["tp2_price"], f" 1:2 TP {format_tv_comma_price(active_trade['tp2_price'], dec)} ", "#089981"),
                 (active_trade["entry_spot"], f" ENTRY {format_tv_comma_price(active_trade['entry_spot'], dec)} ", "#2563eb"),
@@ -2206,7 +1898,7 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
                         clip_on=False, zorder=9)
 
         now_utc = get_utc_now()
-        rem_sec = max(0, (5 - (now_utc.minute % 5)) * 60 - now_utc.second) if is_trade_view else max(0, (60 - now_utc.minute) * 60 - now_utc.second)
+        rem_sec = max(0, (60 - now_utc.minute) * 60 - now_utc.second)
         mm, ss  = divmod(rem_sec, 60)
         ax.text(right_edge_idx + 0.25, live_spot, f" {format_tv_comma_price(live_spot, dec)} \n {mm:02d}:{ss:02d} ",
                 fontsize=7.8, fontweight="bold", color="#ffffff", va="center", ha="left",
@@ -2225,12 +1917,8 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
 
         top_ax = fig.add_axes([0.015, 0.915, 0.96, 0.075], facecolor="#ffffff")
         top_ax.axis("off")
-        hdr_title = (
-            f"{hdr_nam} ({mt5_sym}) · {active_trade.get('model_name', 'SMC + ICT')} Execution (5m)"
-            if is_trade_view else
-            f"{hdr_nam} ({mt5_sym}) · MT5-Synced 1H HTF + Deep Heatmap & Orderflow"
-        )
-        top_ax.text(0.0, 0.72, hdr_title, fontsize=9.5, fontweight="bold", color="#131722", va="center", ha="left")
+        top_ax.text(0.0, 0.72, f"{hdr_nam} ({mt5_sym}) · MT5-Synced 1H HTF + Deep Heatmap & Orderflow",
+                    fontsize=9.5, fontweight="bold", color="#131722", va="center", ha="left")
         top_ax.text(0.0, 0.22,
                     f"O {format_tv_comma_price(o_val, dec)}   H {format_tv_comma_price(h_val, dec)}   L {format_tv_comma_price(l_val, dec)}   C {format_tv_comma_price(c_val, dec)}   {chg_val:+.{dec}f} ({chg_pct:+.2f}%)",
                     fontsize=8.6, fontweight="bold", color=ohlc_col, va="center", ha="left")
@@ -2246,12 +1934,8 @@ def generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=N
                     va="center", ha="right", bbox=dict(boxstyle="round,pad=0.24", facecolor=bias_bg, edgecolor="#cbd5e1", linewidth=0.7))
 
         gap_label = "650+ Pts" if is_btc else "$10+ Pts"
-        footer_txt = (
-            "Telegram Bot · MT5-Synced · SMC + ICT Dual Engine (ICT 2022 + BOS/OTE) · Deep Heatmap"
-            if is_trade_view else
-            f"Telegram Bot · MT5-Synced · {mt5_sym} 1H HTF ({gap_label}) · Deep 5000-Lvl Heatmap Active"
-        )
-        fig.text(0.015, 0.018, footer_txt, fontsize=8.8, fontweight="bold", color="#131722")
+        fig.text(0.015, 0.018, f"Telegram Bot · MT5-Synced · 1H Bias + 15M Sweep + 5M MSS ({gap_label}) · $100 Risk / 1 Trade",
+                 fontsize=8.6, fontweight="bold", color="#131722")
 
         buf = io.BytesIO()
         plt.savefig(buf, format="png", dpi=100, facecolor="#ffffff")
@@ -2319,6 +2003,8 @@ def send_instant_preview_chart(pair_key=None):
     _, _, sess_status_txt, sessions_str = get_active_sessions_info(is_btc)
     _, spread_status_txt                = check_low_spread_window(info)
 
+    no_trade_note = "⚠️ <b>1H is RANGING/CHOPPY — Stand Aside!</b>\n" if roadmap["h1_bias"] == "RANGING" else ""
+
     ask_txt = (
         f"<code>{format_price(of_heat['ask_walls'][0]['price'], dec)}</code> ({format_usd_compact(of_heat['ask_walls'][0]['usd_val'])})"
         if of_heat["ask_walls"] else "<code>Clear</code>"
@@ -2333,7 +2019,8 @@ def send_instant_preview_chart(pair_key=None):
         f"🕒 <b>Session:</b> {sess_status_txt}\n"
         f"🕒 <b>Sessions:</b> {sessions_str}\n"
         f"💧 <b>Spread Window:</b> {spread_status_txt}\n"
-        f"🧭 <b>1H / 15M Bias:</b> <b>{roadmap['h1_bias']} / {roadmap['m15_bias']}</b> | 📍 <b>Live:</b> <code>{format_price(live_spot, dec)}</code>\n\n"
+        f"🧭 <b>1H Context:</b> <b>{roadmap['h1_bias']}</b> | 📍 <b>Live:</b> <code>{format_price(live_spot, dec)}</code>\n"
+        f"{no_trade_note}\n"
         f"📌 <b>Major HTF Levels (1H / 4H / Weekly):</b>\n"
         f"• <b>PDH / PDL:</b> <code>{format_price(roadmap['pdh'], dec)}</code> / <code>{format_price(roadmap['pdl'], dec)}</code>\n"
         f"• <b>4H Swing H / L:</b> <code>{format_price(roadmap['htf_4h_high'], dec)}</code> / <code>{format_price(roadmap['htf_4h_low'], dec)}</code>\n"
@@ -2342,7 +2029,7 @@ def send_instant_preview_chart(pair_key=None):
         f"• <b>Ask Wall:</b> {ask_txt} | <b>Bid Wall:</b> {bid_txt}\n"
         f"• <b>Book Imbalance:</b> {of_heat['book_imbalance_pct']:+.1f}%\n"
         f"⚡ <b>Orderflow (5M):</b> {of_heat['flow_label']} | 5-Bar CVD: <b>{of_heat['cvd_5_pct']:+.1f}%</b>\n\n"
-        f"🤖 <b>Auto-Trade Engine:</b> SMC + ICT Dual Model (ICT 2022 FVG + BOS/OTE)."
+        f"🤖 <b>Auto-Trade Mode:</b> 1H Trend + 15M Sweep + 5M MSS ($100 Risk · Max 1 Trade/Day)."
     )
 
     send_telegram_signal_with_chart(caption, chart_buf)
@@ -2355,7 +2042,7 @@ def send_live_status_summary():
     today_name                 = WEEKDAY_NAMES[get_ny_weekday_index(get_utc_now())]
 
     report = (
-        f"📊 <b>$5,000 TWO-STEP FUNDED STATUS (SMC + ICT DUAL ENGINE)</b>\n\n"
+        f"📊 <b>A+ STRATEGY 1 STATUS ($100 RISK · 1 TRADE/DAY)</b>\n\n"
         f"📅 <b>Day:</b> <b>{today_name}</b> | 🕒 <b>Session:</b> {sess_status_txt}\n"
         f"🚦 <b>Risk Guard:</b> <b>{'🟢 READY TO TRADE' if can_tr else '🔴 LOCKED (' + guard_reason + ')'}</b>\n"
         f"💰 <b>Balance / Equity:</b> <b>${bal:.2f} / ${eq:.2f}</b> (Peak: ${HIGH_WATER_MARK_USD:.2f})\n"
@@ -2375,7 +2062,7 @@ def send_live_status_summary():
                 rm     = extract_roadmap_session_levels_and_1h_bias(df_1h, df_15m, live_spot, info["decimals"], is_crypto=info.get("is_crypto", False))
                 of_h   = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
                 pend   = pending_pre_alerts.get(name)
-                st_str = f"⏳ Pullback @ {format_price(pend['entry_spot'], info['decimals'])}" if pend else f"OF:{of_h['delta_pct']:+.1f}% | 15M:{rm['m15_bias']}"
+                st_str = f"⏳ Pre-Alert @ {format_price(pend['entry_spot'], info['decimals'])}" if pend else f"OF:{of_h['delta_pct']:+.1f}% | PDH:{format_price(rm['pdh'], info['decimals'])}"
                 report += f"🔹 <b>{info['mt5_name']}:</b> <code>{format_price(live_spot, info['decimals'])}</code> | {sp_txt} | 1H: <b>{rm['h1_bias']}</b> ({st_str})\n"
             else:
                 report += f"🔹 <b>{info['mt5_name']}:</b> {sp_txt}\n"
@@ -2433,7 +2120,7 @@ def check_telegram_commands():
         pass
 
 # =====================================================================
-# 10. TRADE EXECUTION, PRE-ALERTS & TRADE MANAGEMENT
+# 10. TRADE EXECUTION, LOCKED PRE-ALERTS & TRADE MANAGEMENT
 # =====================================================================
 def dispatch_confirmed_trade_alert(name, info, df_1h, df_15m, df_5m, live_spot, cand, closed_time, of_heat=None):
     global trades_today, last_candle_traded, last_setup_traded
@@ -2452,7 +2139,6 @@ def dispatch_confirmed_trade_alert(name, info, df_1h, df_15m, df_5m, live_spot, 
     reward_usd = round((risk_usd * PRIMARY_RR_TARGET) - cost_usd, 2)
     day_name   = WEEKDAY_NAMES[get_ny_weekday_index(closed_time)]
     _, sp_txt  = check_low_spread_window(info)
-    model_lbl  = cand.get("model_name", "SMC + ICT")
 
     cand["stage"]            = "CONFIRMED_BREAKOUT"
     last_candle_traded[name] = closed_time
@@ -2473,15 +2159,14 @@ def dispatch_confirmed_trade_alert(name, info, df_1h, df_15m, df_5m, live_spot, 
     })
 
     msg = (
-        f"🚨 <b>ENTER NOW — {info['mt5_name']} (TRADE #{trades_today}/{MAX_DAILY_TRADES} · {day_name})</b> 🚨\n"
-        f"🧠 <b>Model:</b> <b>{model_lbl}</b>\n\n"
+        f"🚨 <b>ENTER NOW — {info['mt5_name']} (A+ TRADE #{trades_today}/{MAX_DAILY_TRADES} · {day_name})</b> 🚨\n\n"
         f"📢 <b>Action:</b> <b>{signal}</b> | 💧 <b>Spread:</b> {sp_txt}\n"
         f"🎯 <b>ENTRY SPOT:</b> <b><code>{format_price(entry_spot, dec)}</code></b> (Live: <code>{format_price(live_spot, dec)}</code>)\n"
-        f"💼 <b>Lot Size (0.25% Risk):</b> <b><code>{lot_size:.2f} Lot</code></b>\n\n"
+        f"💼 <b>Lot Size ($100 Max Risk):</b> <b><code>{lot_size:.2f} Lot</code></b>\n\n"
         f"🛑 <b>Invalidation Stop-Loss:</b> <code>{format_price(sl_level, dec)}</code>\n"
         f"🛡️ <b>1:1 Breakeven Lock (TP1):</b> <code>{format_price(tp1_level, dec)}</code>\n"
         f"🎯 <b>1:2 Full Target (TP2):</b> <code>{format_price(tp2_level, dec)}</code>\n\n"
-        f"🔍 <b>SMC/ICT Checklist:</b>\n{cand['why_text']}\n\n"
+        f"🔍 <b>Setup Checklist:</b>\n{cand['why_text']}\n\n"
         f"⚖️ <b>Risk (incl. cost):</b> ${risk_usd:.2f}  |  <b>Net 1:2 Reward:</b> +${reward_usd:.2f}"
     )
 
@@ -2500,8 +2185,6 @@ def dispatch_pre_alert_setup(name, info, df_1h, df_15m, df_5m, live_spot, cand, 
     risk_usd   = cand["planned_risk_usd"]
     reward_usd = round((risk_usd * PRIMARY_RR_TARGET) - cand.get("cost_usd", 0.35), 2)
     _, sp_txt  = check_low_spread_window(info)
-    model_lbl  = cand.get("model_name", "SMC + ICT")
-    wait_txt   = "Pullback into FVG/OTE Zone" if cand.get("trigger_mode") == "PULLBACK" else "Breakout Trigger"
 
     cand["created_utc"]         = get_utc_now()
     pending_pre_alerts[name]    = cand
@@ -2509,13 +2192,12 @@ def dispatch_pre_alert_setup(name, info, df_1h, df_15m, df_5m, live_spot, cand, 
     last_setup_traded[name]     = cand["setup_id"]
 
     msg = (
-        f"⏳ <b>PRE-ALERT LOCKED — {info['mt5_name']}</b> ⏳\n"
-        f"🧠 <b>Model:</b> <b>{model_lbl}</b> ({wait_txt})\n\n"
+        f"⏳ <b>PRE-ALERT LOCKED — {info['mt5_name']}</b> ⏳\n\n"
         f"📢 <b>Upcoming Action:</b> <b>{cand['action']}</b> | 💧 <b>Spread:</b> {sp_txt}\n"
-        f"🧲 <b>Setup Trigger:</b> <b>{cand['swept_level_name']}</b>\n"
+        f"🧲 <b>Swept Level:</b> <b>{cand['swept_level_name']}</b>\n"
         f"📍 <b>Current Live Price:</b> <code>{format_price(live_spot, dec)}</code>\n"
-        f"🎯 <b>LOCKED ENTRY ZONE:</b> <b><code>{format_price(entry_spot, dec)}</code></b>\n\n"
-        f"💼 <b>Lot Size ($12.50 Max Risk):</b> <b><code>{lot_size:.2f} Lot</code></b>\n"
+        f"🎯 <b>LOCKED ENTRY SPOT:</b> <b><code>{format_price(entry_spot, dec)}</code></b>\n\n"
+        f"💼 <b>Lot Size ($100 Max Risk):</b> <b><code>{lot_size:.2f} Lot</code></b>\n"
         f"🛑 <b>Invalidation SL:</b> <code>{format_price(sl_level, dec)}</code>\n"
         f"🛡️ <b>1:1 Lock (TP1):</b> <code>{format_price(tp1_level, dec)}</code>\n"
         f"🎯 <b>1:2 Target (TP2):</b> <code>{format_price(tp2_level, dec)}</code> (+${reward_usd:.2f})"
@@ -2558,42 +2240,27 @@ def check_pending_pre_alerts_realtime():
         closed_time = to_utc_timestamp(df_5m.index[-2])
         live_open   = float(df_5m.iloc[-1]["Open"])
 
-        if cand["direction"] == "BUY":
-            if live_spot <= cand["sl_price"]:
-                pending_pre_alerts[name] = None
-                pre_alert_cooldown[name] = now_utc + timedelta(minutes=20)
-                send_telegram_message(
-                    f"❌ <b>PRE-ALERT INVALIDATED — {info['mt5_name']}</b>\n"
-                    f"Price broke below invalidation SL (<code>{format_price(cand['sl_price'], dec)}</code>). No trade taken."
-                )
-                continue
-            if cand.get("trigger_mode") == "PULLBACK" and live_spot >= cand["tp1_price"]:
-                pending_pre_alerts[name] = None
-                continue
-        else:
-            if live_spot >= cand["sl_price"]:
-                pending_pre_alerts[name] = None
-                pre_alert_cooldown[name] = now_utc + timedelta(minutes=20)
-                send_telegram_message(
-                    f"❌ <b>PRE-ALERT INVALIDATED — {info['mt5_name']}</b>\n"
-                    f"Price broke above invalidation SL (<code>{format_price(cand['sl_price'], dec)}</code>). No trade taken."
-                )
-                continue
-            if cand.get("trigger_mode") == "PULLBACK" and live_spot <= cand["tp1_price"]:
-                pending_pre_alerts[name] = None
-                continue
-
-        if cand.get("trigger_mode") == "PULLBACK":
-            triggered_now = (
-                (cand["direction"] == "BUY" and live_spot <= cand["entry_spot"] and live_spot > cand["sl_price"]) or
-                (cand["direction"] == "SELL" and live_spot >= cand["entry_spot"] and live_spot < cand["sl_price"])
+        if cand["direction"] == "BUY" and live_spot <= cand["sl_price"]:
+            pending_pre_alerts[name] = None
+            pre_alert_cooldown[name] = now_utc + timedelta(minutes=20)
+            send_telegram_message(
+                f"❌ <b>PRE-ALERT INVALIDATED — {info['mt5_name']}</b>\n"
+                f"Price broke below invalidation SL (<code>{format_price(cand['sl_price'], dec)}</code>). No trade taken."
             )
-        else:
-            triggered_now = (
-                (cand["direction"] == "BUY" and live_spot >= cand["entry_spot"] and live_spot > live_open) or
-                (cand["direction"] == "SELL" and live_spot <= cand["entry_spot"] and live_spot < live_open)
+            continue
+        elif cand["direction"] == "SELL" and live_spot >= cand["sl_price"]:
+            pending_pre_alerts[name] = None
+            pre_alert_cooldown[name] = now_utc + timedelta(minutes=20)
+            send_telegram_message(
+                f"❌ <b>PRE-ALERT INVALIDATED — {info['mt5_name']}</b>\n"
+                f"Price broke above invalidation SL (<code>{format_price(cand['sl_price'], dec)}</code>). No trade taken."
             )
+            continue
 
+        triggered_now = (
+            (cand["direction"] == "BUY" and live_spot >= cand["entry_spot"] and live_spot > live_open) or
+            (cand["direction"] == "SELL" and live_spot <= cand["entry_spot"] and live_spot < live_open)
+        )
         if triggered_now:
             of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
             dispatch_confirmed_trade_alert(name, info, df_1h, df_15m, df_5m, live_spot, cand, closed_time, of_heat=of_heat)
@@ -2719,9 +2386,9 @@ def scan_markets():
         send_telegram_message(
             f"🔔 <b>SESSION PRE-BRIEF ({today_name})</b> 🔔\n\n"
             f"🕒 <b>Active Windows:</b> {sessions_str}\n"
-            f"🧠 <b>Models:</b> ICT 2022 (Sweep + MSS + FVG) + SMC BOS/OTE\n"
+            f"🧠 <b>Strategy:</b> 1H Trend + 15M Sweep + 5M MSS (A+ Only)\n"
             f"🔥 <b>Confirmation:</b> Deep 5000-Lvl Heatmap + Orderflow Delta\n"
-            f"📋 <b>Risk:</b> <b>$12.50 (0.25%)</b> | Max <b>2 trades</b>/day\n"
+            f"📋 <b>Risk:</b> <b>$100.00 / trade</b> | Max <b>1 trade</b>/day\n"
             f"• Sending charts for <b>XAUUSD</b> and <b>BTCUSD</b>..."
         )
         send_instant_preview_chart("XAU/USD")
@@ -2765,7 +2432,7 @@ def scan_markets():
                 continue
 
             of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
-            cand = evaluate_smc_ict_combo_setup(
+            cand = evaluate_roadmap_sweep_mss_setup(
                 name, info, df_1h, df_15m, df_5m, live_spot,
                 ignore_locks=False, of_heat=of_heat
             )
@@ -2781,15 +2448,15 @@ def scan_markets():
             print(f"Error scanning {name}: {e}", flush=True)
 
 if __name__ == "__main__":
-    print("Starting SMC + ICT Dual Engine Bot (Deep 5000-Lvl Heatmap)...", flush=True)
+    print("Starting Strategy 1 Bot ($100 Risk / Max 1 Trade/Day)...", flush=True)
     flush_old_telegram_updates()
     threading.Thread(target=fetch_live_economic_calendar, daemon=True).start()
 
     send_telegram_message(
-        f"⚡ <b>$5,000 Two-Step Funded Bot Active (SMC + ICT Dual Engine)</b>\n"
-        f"• <b>Model A:</b> ICT 2022 (15M Sweep + 5M MSS + FVG Pullback)\n"
-        f"• <b>Model B:</b> SMC BOS + OTE (50–79% Fib + Order Block)\n"
-        f"• <b>Filter:</b> Deep 5000-Lvl Heatmap (BTC 600+ Pts / Gold $16+ Gap) + Orderflow Delta\n"
+        f"⚡ <b>A+ Strategy 1 Bot Active ($100 Risk · Max 1 Trade/Day)</b>\n"
+        f"• <b>Strategy:</b> 1H Trend + 15M Sweep + 5M MSS + Pair Radar\n"
+        f"• <b>Filter:</b> Deep 5000-Lvl Heatmap + 5M Orderflow Delta + Low Spread\n"
+        f"• <b>Risk Rules:</b> $100 Risk/Trade · 1:1 BE Lock · 1:2 TP (+$200)\n"
         f"• <b>Sessions:</b> London + New York Active (BTC/USD 24/7)\n"
         f"• <b>Commands:</b> <code>/gold</code>, <code>/btc</code>, <code>/backtest</code>, <code>/status</code>, <code>/reset</code>"
     )
