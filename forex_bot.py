@@ -54,8 +54,9 @@ DATA_EXECUTOR = ThreadPoolExecutor(max_workers=6)
 # =====================================================================
 # 1. CONFIGURATION ($100 RISK / TRADE · MAX 1 A+ TRADE / DAY)
 # =====================================================================
-BOT_TOKEN = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
-CHAT_ID   = os.getenv("CHAT_ID") or "5610520408"
+BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
+CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
+TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY") or ""  # Optional: Exact Spot XAU/USD feed
 
 STARTING_CAPITAL_USD             = 5000.0
 HIGH_WATER_MARK_USD              = 5000.0
@@ -569,6 +570,41 @@ def fetch_tradingview_live_candle_and_spot(tv_tickers, screener="cfd"):
             pass
     return None
 
+def fetch_twelvedata_spot_ohlc(symbol="XAU/USD", interval_str="5m", limit=200):
+    """Optional real-time Spot XAU/USD feed when TWELVEDATA_API_KEY is configured."""
+    if not TWELVEDATA_API_KEY:
+        return None
+    iv_map = {"5m": "5min", "15m": "15min", "1h": "1h"}
+    td_iv = iv_map.get(interval_str)
+    if not td_iv:
+        return None
+    url = "https://api.twelvedata.com/time_series"
+    params = {
+        "symbol": symbol,
+        "interval": td_iv,
+        "outputsize": limit,
+        "timezone": "UTC",
+        "apikey": TWELVEDATA_API_KEY
+    }
+    try:
+        res = HTTP_SESSION.get(url, params=params, timeout=3.5)
+        if res.status_code == 200:
+            data = res.json()
+            vals = data.get("values")
+            if isinstance(vals, list) and len(vals) >= 40:
+                df = pd.DataFrame(vals)
+                df["Date"] = pd.to_datetime(df["datetime"], utc=True)
+                df.set_index("Date", inplace=True)
+                df.sort_index(inplace=True)
+                df.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close"}, inplace=True)
+                for col in ["Open", "High", "Low", "Close"]:
+                    df[col] = df[col].astype(float)
+                df["Volume"] = 1.0
+                return df[["Open", "High", "Low", "Close", "Volume"]]
+    except Exception:
+        pass
+    return None
+
 def fetch_coinbase_usd_ohlc(product_id, interval_str="5m", limit=220):
     if not product_id:
         return None
@@ -710,7 +746,7 @@ def fetch_live_orderflow_delta(binance_symbol):
         return {
             "delta_pct": 0.0, "cvd_5_pct": 0.0, "vol_ratio": 1.0,
             "bullish_absorption": False, "bearish_absorption": False,
-            "flow_label": "Neutral", "ok": False
+            "flow_label": "Neutral", "candle_strip": "", "ok": False
         }
 
     for base_url in ["https://data-api.binance.vision/api/v3/klines", "https://api.binance.com/api/v3/klines"]:
@@ -774,6 +810,7 @@ def fetch_live_orderflow_delta(binance_symbol):
                 "bullish_absorption": bull_abs,
                 "bearish_absorption": bear_abs,
                 "flow_label": flow_label,
+                "candle_strip": "",
                 "ok": True
             }
         except Exception:
@@ -782,27 +819,122 @@ def fetch_live_orderflow_delta(binance_symbol):
     return {
         "delta_pct": 0.0, "cvd_5_pct": 0.0, "vol_ratio": 1.0,
         "bullish_absorption": False, "bearish_absorption": False,
-        "flow_label": "⚪ Feed N/A", "ok": False
+        "flow_label": "⚪ Feed N/A", "candle_strip": "", "ok": False
     }
 
-def get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot):
+def compute_mt5_synced_orderflow_from_5m(df_5m):
+    """
+    MT5-synced 5M candles se direct Orderflow (5M) aur 5-Bar CVD (last 25 min) nikalta hai.
+    - Pichhli 5 candles (25 min) green hain -> 5-Bar CVD 100% PLUS (+) aayega.
+    - Pichhli 5 candles (25 min) red hain   -> 5-Bar CVD 100% MINUS (-) aayega.
+    """
+    if df_5m is None or len(df_5m) < 6:
+        return {
+            "delta_pct": 0.0, "cvd_5_pct": 0.0, "vol_ratio": 1.0,
+            "bullish_absorption": False, "bearish_absorption": False,
+            "flow_label": "⚪ Feed N/A", "candle_strip": "", "ok": False
+        }
+
+    recent_5 = df_5m.iloc[-5:]
+    prev_bars = df_5m.iloc[-16:-1] if len(df_5m) >= 16 else df_5m.iloc[:-1]
+
+    ranges_prev = (prev_bars["High"].astype(float) - prev_bars["Low"].astype(float)).values
+    avg_rng = float(np.mean(ranges_prev)) if len(ranges_prev) > 0 else 1e-6
+    avg_rng = max(avg_rng, 1e-9)
+
+    total_body  = 0.0
+    total_range = 0.0
+    candle_deltas = []
+    candle_ranges = []
+    candle_strip  = []
+
+    for _, row in recent_5.iterrows():
+        o = float(row["Open"])
+        h = float(row["High"])
+        l = float(row["Low"])
+        c = float(row["Close"])
+        rng  = max(h - l, 1e-9)
+        body = c - o
+
+        total_body  += body
+        total_range += rng
+        candle_ranges.append(rng)
+        candle_deltas.append(round((body / rng) * 100.0, 1))
+
+        if body > 0:
+            candle_strip.append("🟢")
+        elif body < 0:
+            candle_strip.append("🔴")
+        else:
+            candle_strip.append("⚪")
+
+    cvd_5_pct = round((total_body / max(total_range, 1e-9)) * 100.0, 1)
+
+    # Agar live 5M candle abhi-abhi khuli hai (chhoti range), toh pichhli closed candle use karo
+    if candle_ranges[-1] >= (avg_rng * 0.30):
+        delta_pct = candle_deltas[-1]
+        active_rng = candle_ranges[-1]
+    else:
+        delta_pct = candle_deltas[-2]
+        active_rng = candle_ranges[-2]
+
+    vol_ratio = round(active_rng / avg_rng, 2)
+
+    bull_abs, bear_abs = False, False
+    for idx in (-2, -1):
+        bar = recent_5.iloc[idx]
+        bo, bh, bl, bc = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"])
+        brng = max(bh - bl, 1e-9)
+        close_pos = (bc - bl) / brng
+        upper_wick_r = (bh - max(bo, bc)) / brng
+        lower_wick_r = (min(bo, bc) - bl) / brng
+        if (brng / avg_rng) >= 1.10 and lower_wick_r >= 0.40 and close_pos >= 0.60 and bc >= bo:
+            bull_abs = True
+        if (brng / avg_rng) >= 1.10 and upper_wick_r >= 0.40 and close_pos <= 0.40 and bc <= bo:
+            bear_abs = True
+
+    if bull_abs:
+        flow_label = f"🟢 Bullish Absorption ({delta_pct:+.1f}%)"
+    elif bear_abs:
+        flow_label = f"🔴 Bearish Absorption ({delta_pct:+.1f}%)"
+    elif delta_pct >= 8.0:
+        flow_label = f"🟢 Buyers Control ({delta_pct:+.1f}%)"
+    elif delta_pct <= -8.0:
+        flow_label = f"🔴 Sellers Control ({delta_pct:+.1f}%)"
+    else:
+        flow_label = f"⚪ Balanced Flow ({delta_pct:+.1f}%)"
+
+    return {
+        "delta_pct": delta_pct,
+        "cvd_5_pct": cvd_5_pct,
+        "vol_ratio": vol_ratio,
+        "bullish_absorption": bull_abs,
+        "bearish_absorption": bear_abs,
+        "flow_label": flow_label,
+        "candle_strip": "".join(candle_strip),
+        "ok": True
+    }
+
+def get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot, df_5m=None):
     now_ts = time.time()
     cached = orderflow_heatmap_cache.get(pair_name)
+    is_btc = info.get("is_crypto", False)
+
     if cached and (now_ts - cached["ts"]) <= 20.0:
-        return cached["data"]
+        book_res = cached["book_res"]
+    else:
+        sym      = info.get("binance_symbol")
+        dec      = info["decimals"]
+        bin_sz   = info.get("heatmap_bin_size", 100.0 if is_btc else 3.00)
+        min_gap  = info.get("heatmap_min_wall_gap", 500.0 if is_btc else 12.0)
+        min_dist = info.get("heatmap_min_dist_from_spot", 300.0 if is_btc else 8.0)
+        book_res = fetch_live_orderbook_heatmap(sym, live_spot, bin_sz, min_gap, min_dist, dec)
+        orderflow_heatmap_cache[pair_name] = {"ts": now_ts, "book_res": book_res}
 
-    sym      = info.get("binance_symbol")
-    dec      = info["decimals"]
-    is_btc   = info.get("is_crypto", False)
-    bin_sz   = info.get("heatmap_bin_size", 100.0 if is_btc else 3.00)
-    min_gap  = info.get("heatmap_min_wall_gap", 500.0 if is_btc else 12.0)
-    min_dist = info.get("heatmap_min_dist_from_spot", 300.0 if is_btc else 8.0)
-
-    f_book = DATA_EXECUTOR.submit(fetch_live_orderbook_heatmap, sym, live_spot, bin_sz, min_gap, min_dist, dec)
-    f_flow = DATA_EXECUTOR.submit(fetch_live_orderflow_delta, sym)
-
-    book_res = f_book.result()
-    flow_res = f_flow.result()
+    if df_5m is not None and len(df_5m) >= 6:
+        flow_res = compute_mt5_synced_orderflow_from_5m(df_5m)
+    else:
+        flow_res = fetch_live_orderflow_delta(info.get("binance_symbol"))
 
     snap = {
         "available": bool(book_res["ok"] or flow_res["ok"]),
@@ -817,9 +949,9 @@ def get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot):
         "bullish_absorption": flow_res["bullish_absorption"],
         "bearish_absorption": flow_res["bearish_absorption"],
         "flow_label": flow_res["flow_label"],
-        "source_note": "Deep 5000-Lvl Book" if is_btc else "PAXG 5000-Lvl Proxy"
+        "candle_strip": flow_res.get("candle_strip", ""),
+        "source_note": "Deep 5000-Lvl Book · MT5 5M Synced" if is_btc else "PAXG Heatmap · MT5 5M Synced"
     }
-    orderflow_heatmap_cache[pair_name] = {"ts": now_ts, "data": snap}
     return snap
 
 def sanitize_ohlc_dataframe(df, min_bars=40):
@@ -853,6 +985,37 @@ def sanitize_ohlc_dataframe(df, min_bars=40):
         df["Volume"] = 1.0
     return df[["Open", "High", "Low", "Close", "Volume"]]
 
+def _sync_live_bar_to_df(df, bucket_ts, o_val, h_val, l_val, c_val):
+    """Live MT5/TV candle ko sahi time-bucket par update ya append karta hai bina pichhli closed candle ko bigaade."""
+    ts = pd.Timestamp(bucket_ts)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("UTC")
+    else:
+        ts = ts.tz_convert("UTC")
+    hi = max(float(h_val), float(o_val), float(c_val))
+    lo = min(float(l_val), float(o_val), float(c_val))
+
+    if ts in df.index:
+        df.loc[ts, "Open"]  = float(o_val)
+        df.loc[ts, "High"]  = max(float(df.loc[ts, "High"]), hi)
+        df.loc[ts, "Low"]   = min(float(df.loc[ts, "Low"]), lo)
+        df.loc[ts, "Close"] = float(c_val)
+    elif ts > df.index[-1]:
+        vol_default = float(df["Volume"].iloc[-1]) if "Volume" in df.columns and len(df) > 0 else 1.0
+        new_row = pd.DataFrame(
+            [{"Open": float(o_val), "High": hi, "Low": lo, "Close": float(c_val), "Volume": vol_default}],
+            index=pd.DatetimeIndex([ts])
+        )
+        df = pd.concat([df, new_row])
+        df.sort_index(inplace=True)
+    else:
+        last_idx = df.index[-1]
+        df.loc[last_idx, "Open"]  = float(o_val)
+        df.loc[last_idx, "High"]  = hi
+        df.loc[last_idx, "Low"]   = lo
+        df.loc[last_idx, "Close"] = float(c_val)
+    return df
+
 def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
     now_ts     = time.time()
     now_utc    = get_utc_now()
@@ -875,9 +1038,39 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
             raw_df_5m  = cached["raw_df_5m"].copy()
 
     if raw_df_1h is None or raw_df_15m is None or raw_df_5m is None:
-        h1_limit = 240
+        h1_limit  = 240
+        is_crypto = info.get("is_crypto", False)
 
-        if info.get("coinbase_symbol"):
+        # 1. Optional exact Spot Gold feed via TwelveData (agar API key set ho)
+        if (not is_crypto) and TWELVEDATA_API_KEY:
+            f_1h  = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "1h", h1_limit)
+            f_15m = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "15m", 180)
+            f_5m  = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "5m", 160)
+            raw_df_1h  = f_1h.result()
+            raw_df_15m = f_15m.result()
+            raw_df_5m  = f_5m.result()
+
+        # 2. Forex / Gold (XAU/USD): Real Gold (GC=F) ko PAXGUSDT se pehle priority dein taaki MT5 candles se match rahe
+        if (not is_crypto) and (raw_df_1h is None or raw_df_15m is None or raw_df_5m is None):
+            for yf_sym in info.get("yf_symbols", []):
+                try:
+                    tkr   = yf.Ticker(yf_sym)
+                    r_1h  = tkr.history(period="15d", interval="1h", auto_adjust=False)
+                    r_15m = tkr.history(period="10d", interval="15m", auto_adjust=False)
+                    r_5m  = tkr.history(period="5d", interval="5m", auto_adjust=False)
+                    c_1h  = sanitize_ohlc_dataframe(r_1h, min_bars=40)
+                    c_15m = sanitize_ohlc_dataframe(r_15m, min_bars=50)
+                    c_5m  = sanitize_ohlc_dataframe(r_5m, min_bars=50)
+                    if c_1h is not None and c_15m is not None and c_5m is not None:
+                        age_5m = (now_utc - to_utc_timestamp(c_5m.index[-1])).total_seconds() / 60.0
+                        if (not is_forex_market_open()) or age_5m <= 35.0:
+                            raw_df_1h, raw_df_15m, raw_df_5m = c_1h, c_15m, c_5m
+                            break
+                except Exception:
+                    continue
+
+        # 3. Crypto (BTC/USD): Coinbase USD Spot
+        if (raw_df_1h is None or raw_df_15m is None or raw_df_5m is None) and info.get("coinbase_symbol"):
             cb_sym = info["coinbase_symbol"]
             f_1h  = DATA_EXECUTOR.submit(fetch_coinbase_usd_ohlc, cb_sym, "1h", h1_limit)
             f_15m = DATA_EXECUTOR.submit(fetch_coinbase_usd_ohlc, cb_sym, "15m", 180)
@@ -886,6 +1079,7 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
             raw_df_15m = f_15m.result()
             raw_df_5m  = f_5m.result()
 
+        # 4. Binance fallback (BTC ya agar Gold ka GC=F unavailable ho)
         if (raw_df_1h is None or raw_df_15m is None or raw_df_5m is None) and info.get("binance_symbol"):
             sym = info["binance_symbol"]
             f_1h  = DATA_EXECUTOR.submit(fetch_binance_vision_ohlc, sym, "1h", h1_limit)
@@ -895,6 +1089,7 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
             raw_df_15m = f_15m.result()
             raw_df_5m  = f_5m.result()
 
+        # 5. Final yfinance fallback
         if raw_df_1h is None or raw_df_15m is None or raw_df_5m is None:
             for yf_sym in info.get("yf_symbols", []):
                 try:
@@ -955,31 +1150,19 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
                     for ok in oldest_keys:
                         mem_pair[tf_key].pop(ok, None)
 
-            for tf_key, df_target in (("5m", df_5m), ("15m", df_15m), ("1h", df_1h)):
-                for ts_k, (mo, mh, ml, mc) in mem_pair[tf_key].items():
-                    if ts_k in df_target.index:
-                        df_target.loc[ts_k, "Open"]  = mo
-                        df_target.loc[ts_k, "High"]  = max(mh, mo, mc)
-                        df_target.loc[ts_k, "Low"]   = min(ml, mo, mc)
-                        df_target.loc[ts_k, "Close"] = mc
+            for ts_k, (mo, mh, ml, mc) in sorted(mem_pair["5m"].items()):
+                if ts_k in df_5m.index or ts_k > df_5m.index[-1]:
+                    df_5m = _sync_live_bar_to_df(df_5m, ts_k, mo, mh, ml, mc)
+            for ts_k, (mo, mh, ml, mc) in sorted(mem_pair["15m"].items()):
+                if ts_k in df_15m.index or ts_k > df_15m.index[-1]:
+                    df_15m = _sync_live_bar_to_df(df_15m, ts_k, mo, mh, ml, mc)
+            for ts_k, (mo, mh, ml, mc) in sorted(mem_pair["1h"].items()):
+                if ts_k in df_1h.index or ts_k > df_1h.index[-1]:
+                    df_1h = _sync_live_bar_to_df(df_1h, ts_k, mo, mh, ml, mc)
 
-            last_idx_5m = df_5m.index[-1]
-            df_5m.loc[last_idx_5m, "Open"]  = tv_data["o5"]
-            df_5m.loc[last_idx_5m, "High"]  = max(tv_data["h5"], tv_spot)
-            df_5m.loc[last_idx_5m, "Low"]   = min(tv_data["l5"], tv_spot)
-            df_5m.loc[last_idx_5m, "Close"] = tv_spot
-
-            last_idx_15m = df_15m.index[-1]
-            df_15m.loc[last_idx_15m, "Open"]  = tv_data["o15"]
-            df_15m.loc[last_idx_15m, "High"]  = max(tv_data["h15"], tv_spot)
-            df_15m.loc[last_idx_15m, "Low"]   = min(tv_data["l15"], tv_spot)
-            df_15m.loc[last_idx_15m, "Close"] = tv_spot
-
-            last_idx_1h = df_1h.index[-1]
-            df_1h.loc[last_idx_1h, "Open"]  = tv_data["o60"]
-            df_1h.loc[last_idx_1h, "High"]  = max(tv_data["h60"], tv_spot)
-            df_1h.loc[last_idx_1h, "Low"]   = min(tv_data["l60"], tv_spot)
-            df_1h.loc[last_idx_1h, "Close"] = tv_spot
+            df_5m  = _sync_live_bar_to_df(df_5m,  bucket_5m,  tv_data["o5"],  tv_data["h5"],  tv_data["l5"],  tv_spot)
+            df_15m = _sync_live_bar_to_df(df_15m, bucket_15m, tv_data["o15"], tv_data["h15"], tv_data["l15"], tv_spot)
+            df_1h  = _sync_live_bar_to_df(df_1h,  bucket_1h,  tv_data["o60"], tv_data["h60"], tv_data["l60"], tv_spot)
 
         live_spot_price = tv_spot
     else:
@@ -1303,7 +1486,7 @@ def evaluate_roadmap_sweep_mss_setup(pair_name, info, df_1h, df_15m, df_5m, live
         return (None, "1H_RANGING_CHOPPY") if return_skip_reason else None
 
     if of_heat is None and ORDERFLOW_HEATMAP_FILTER_ENABLED:
-        of_heat = get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot)
+        of_heat = get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot, df_5m=df_5m)
 
     m15_recent = df_15m.iloc[-6:-1] if len(df_15m) >= 7 else df_15m.iloc[-5:]
     m15_c0     = df_15m.iloc[-2] if len(df_15m) >= 2 else df_15m.iloc[-1]
@@ -1997,7 +2180,7 @@ def send_instant_preview_chart(pair_key=None):
     dec    = info["decimals"]
 
     roadmap = extract_roadmap_session_levels_and_1h_bias(df_1h, df_15m, live_spot, dec, is_crypto=is_btc)
-    of_heat = get_orderflow_and_heatmap_snapshot(pair_key, info, live_spot)
+    of_heat = get_orderflow_and_heatmap_snapshot(pair_key, info, live_spot, df_5m=df_5m)
 
     chart_buf = generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=None, of_heat=of_heat)
     _, _, sess_status_txt, sessions_str = get_active_sessions_info(is_btc)
@@ -2013,6 +2196,7 @@ def send_instant_preview_chart(pair_key=None):
         f"<code>{format_price(of_heat['bid_walls'][0]['price'], dec)}</code> ({format_usd_compact(of_heat['bid_walls'][0]['usd_val'])})"
         if of_heat["bid_walls"] else "<code>Clear</code>"
     )
+    strip_txt = f" ({of_heat['candle_strip']})" if of_heat.get("candle_strip") else ""
 
     caption = (
         f"📊 <b>{info['mt5_name']} • LIVE MARKET CHART (1H HTF)</b>\n"
@@ -2028,7 +2212,7 @@ def send_instant_preview_chart(pair_key=None):
         f"🔥 <b>Major Liquidity Heatmap ({of_heat['source_note']}):</b>\n"
         f"• <b>Ask Wall:</b> {ask_txt} | <b>Bid Wall:</b> {bid_txt}\n"
         f"• <b>Book Imbalance:</b> {of_heat['book_imbalance_pct']:+.1f}%\n"
-        f"⚡ <b>Orderflow (5M):</b> {of_heat['flow_label']} | 5-Bar CVD: <b>{of_heat['cvd_5_pct']:+.1f}%</b>\n\n"
+        f"⚡ <b>Orderflow (5M):</b> {of_heat['flow_label']} | 5-Bar CVD: <b>{of_heat['cvd_5_pct']:+.1f}%</b>{strip_txt}\n\n"
         f"🤖 <b>Auto-Trade Mode:</b> 1H Trend + 15M Sweep + 5M MSS ($100 Risk · Max 1 Trade/Day)."
     )
 
@@ -2060,7 +2244,7 @@ def send_live_status_summary():
                 df_1h  = enrich_price_action_metrics(df_1h)
                 df_15m = enrich_price_action_metrics(df_15m)
                 rm     = extract_roadmap_session_levels_and_1h_bias(df_1h, df_15m, live_spot, info["decimals"], is_crypto=info.get("is_crypto", False))
-                of_h   = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
+                of_h   = get_orderflow_and_heatmap_snapshot(name, info, live_spot, df_5m=df_5m)
                 pend   = pending_pre_alerts.get(name)
                 st_str = f"⏳ Pre-Alert @ {format_price(pend['entry_spot'], info['decimals'])}" if pend else f"OF:{of_h['delta_pct']:+.1f}% | PDH:{format_price(rm['pdh'], info['decimals'])}"
                 report += f"🔹 <b>{info['mt5_name']}:</b> <code>{format_price(live_spot, info['decimals'])}</code> | {sp_txt} | 1H: <b>{rm['h1_bias']}</b> ({st_str})\n"
@@ -2171,7 +2355,7 @@ def dispatch_confirmed_trade_alert(name, info, df_1h, df_15m, df_5m, live_spot, 
     )
 
     if of_heat is None:
-        of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
+        of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot, df_5m=df_5m)
     chart_buf = generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=cand, of_heat=of_heat)
     send_telegram_signal_with_chart(msg, chart_buf)
 
@@ -2204,7 +2388,7 @@ def dispatch_pre_alert_setup(name, info, df_1h, df_15m, df_5m, live_spot, cand, 
     )
 
     if of_heat is None:
-        of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
+        of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot, df_5m=df_5m)
     chart_buf = generate_roadmap_chart(df_1h, df_15m, df_5m, info, live_spot, active_trade=cand, of_heat=of_heat)
     send_telegram_signal_with_chart(msg, chart_buf)
 
@@ -2262,7 +2446,7 @@ def check_pending_pre_alerts_realtime():
             (cand["direction"] == "SELL" and live_spot <= cand["entry_spot"] and live_spot < live_open)
         )
         if triggered_now:
-            of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
+            of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot, df_5m=df_5m)
             dispatch_confirmed_trade_alert(name, info, df_1h, df_15m, df_5m, live_spot, cand, closed_time, of_heat=of_heat)
 
 def manage_open_trades(pair_name, candle_time, live_spot, df_5m, decimals):
@@ -2431,7 +2615,7 @@ def scan_markets():
             if last_candle_traded[name] == closed_time:
                 continue
 
-            of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot)
+            of_heat = get_orderflow_and_heatmap_snapshot(name, info, live_spot, df_5m=df_5m)
             cand = evaluate_roadmap_sweep_mss_setup(
                 name, info, df_1h, df_15m, df_5m, live_spot,
                 ignore_locks=False, of_heat=of_heat
@@ -2455,7 +2639,7 @@ if __name__ == "__main__":
     send_telegram_message(
         f"⚡ <b>A+ Strategy 1 Bot Active ($100 Risk · Max 1 Trade/Day)</b>\n"
         f"• <b>Strategy:</b> 1H Trend + 15M Sweep + 5M MSS + Pair Radar\n"
-        f"• <b>Filter:</b> Deep 5000-Lvl Heatmap + 5M Orderflow Delta + Low Spread\n"
+        f"• <b>Filter:</b> Deep 5000-Lvl Heatmap + MT5-Synced 5M Orderflow + Low Spread\n"
         f"• <b>Risk Rules:</b> $100 Risk/Trade · 1:1 BE Lock · 1:2 TP (+$200)\n"
         f"• <b>Sessions:</b> London + New York Active (BTC/USD 24/7)\n"
         f"• <b>Commands:</b> <code>/gold</code>, <code>/btc</code>, <code>/backtest</code>, <code>/status</code>, <code>/reset</code>"
