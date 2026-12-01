@@ -2,6 +2,7 @@ import os
 import io
 import csv
 import sys
+import json
 import time
 import threading
 import subprocess
@@ -56,7 +57,7 @@ DATA_EXECUTOR = ThreadPoolExecutor(max_workers=6)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
-TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY") or ""  # Optional: Exact Spot XAU/USD feed
+TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY") or ""  # Free key from twelvedata.com (GitHub Secret)
 
 STARTING_CAPITAL_USD             = 5000.0
 HIGH_WATER_MARK_USD              = 5000.0
@@ -77,6 +78,7 @@ STRICT_SESSION_ONLY              = True
 LOW_SPREAD_FILTER_ENABLED        = True
 ORDERFLOW_HEATMAP_FILTER_ENABLED = True
 JOURNAL_CSV_PATH                 = "trading_journal.csv"
+MT5_MEMORY_FILE                  = "mt5_candles_cache.json"
 
 WEEKDAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 WEEKDAY_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -144,6 +146,7 @@ live_bars_memory        = {name: {} for name in FOREX_PAIRS}
 mt5_candle_memory       = {name: {"5m": {}, "15m": {}, "1h": {}} for name in FOREX_PAIRS}
 ohlc_history_cache      = {}
 orderflow_heatmap_cache = {}
+last_mem_save_ts        = 0.0
 
 cached_news_events      = []
 last_news_fetch_time    = 0
@@ -162,6 +165,45 @@ daily_halt_announced    = False
 weekly_halt_announced   = False
 dd_halt_announced       = False
 pre_session_brief_sent  = None
+
+def load_mt5_candle_memory():
+    if not os.path.isfile(MT5_MEMORY_FILE):
+        return
+    try:
+        with open(MT5_MEMORY_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        for p_name in FOREX_PAIRS:
+            if p_name not in raw:
+                continue
+            for tf_key in ("5m", "15m", "1h"):
+                tf_dict = raw[p_name].get(tf_key, {})
+                for k_iso, vals in tf_dict.items():
+                    if isinstance(vals, list) and len(vals) == 4:
+                        ts = pd.Timestamp(k_iso)
+                        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                        mt5_candle_memory[p_name][tf_key][ts] = (
+                            float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3])
+                        )
+    except Exception:
+        pass
+
+def save_mt5_candle_memory(force=False):
+    global last_mem_save_ts
+    now_ts = time.time()
+    if (not force) and (now_ts - last_mem_save_ts) < 60.0:
+        return
+    last_mem_save_ts = now_ts
+    try:
+        out = {}
+        for p_name, tfs in mt5_candle_memory.items():
+            out[p_name] = {}
+            for tf_key, bars in tfs.items():
+                recent_keys = sorted(bars.keys())[-120:]
+                out[p_name][tf_key] = {k.isoformat(): list(bars[k]) for k in recent_keys}
+        with open(MT5_MEMORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(out, f)
+    except Exception:
+        pass
 
 def get_utc_now():
     return datetime.now(timezone.utc)
@@ -570,8 +612,8 @@ def fetch_tradingview_live_candle_and_spot(tv_tickers, screener="cfd"):
             pass
     return None
 
-def fetch_twelvedata_spot_ohlc(symbol="XAU/USD", interval_str="5m", limit=200):
-    """Optional real-time Spot XAU/USD feed when TWELVEDATA_API_KEY is configured."""
+def fetch_twelvedata_spot_ohlc(symbol="XAU/USD", interval_str="5m", limit=450):
+    """Real-time Spot XAU/USD feed when TWELVEDATA_API_KEY is configured (rate-limit safe)."""
     if not TWELVEDATA_API_KEY:
         return None
     iv_map = {"5m": "5min", "15m": "15min", "1h": "1h"}
@@ -587,7 +629,7 @@ def fetch_twelvedata_spot_ohlc(symbol="XAU/USD", interval_str="5m", limit=200):
         "apikey": TWELVEDATA_API_KEY
     }
     try:
-        res = HTTP_SESSION.get(url, params=params, timeout=3.5)
+        res = HTTP_SESSION.get(url, params=params, timeout=4.0)
         if res.status_code == 200:
             data = res.json()
             vals = data.get("values")
@@ -825,22 +867,30 @@ def fetch_live_orderflow_delta(binance_symbol):
 def compute_mt5_synced_orderflow_from_5m(df_5m):
     """
     MT5-synced 5M candles se direct Orderflow (5M) aur 5-Bar CVD (last 25 min) nikalta hai.
-    - Pichhli 5 candles (25 min) green hain -> 5-Bar CVD 100% PLUS (+) aayega.
-    - Pichhli 5 candles (25 min) red hain   -> 5-Bar CVD 100% MINUS (-) aayega.
+    Orderflow (5M), 5-Bar CVD aur 5-candle strip hamesha ek hi exact 5-bar window se bante hain.
     """
-    if df_5m is None or len(df_5m) < 6:
+    if df_5m is None or len(df_5m) < 7:
         return {
             "delta_pct": 0.0, "cvd_5_pct": 0.0, "vol_ratio": 1.0,
             "bullish_absorption": False, "bearish_absorption": False,
             "flow_label": "⚪ Feed N/A", "candle_strip": "", "ok": False
         }
 
-    recent_5 = df_5m.iloc[-5:]
     prev_bars = df_5m.iloc[-16:-1] if len(df_5m) >= 16 else df_5m.iloc[:-1]
-
     ranges_prev = (prev_bars["High"].astype(float) - prev_bars["Low"].astype(float)).values
     avg_rng = float(np.mean(ranges_prev)) if len(ranges_prev) > 0 else 1e-6
     avg_rng = max(avg_rng, 1e-9)
+
+    live_row = df_5m.iloc[-1]
+    live_rng = max(float(live_row["High"]) - float(live_row["Low"]), 0.0)
+    now_utc = get_utc_now()
+    secs_into_bar = (now_utc.minute % 5) * 60 + now_utc.second
+
+    # Agar nayi 5M candle abhi-abhi khuli hai (< 45 sec aur chhoti range), toh 5 freshly closed candles use karo
+    if secs_into_bar < 45 and live_rng < (avg_rng * 0.25):
+        window_5 = df_5m.iloc[-6:-1]
+    else:
+        window_5 = df_5m.iloc[-5:]
 
     total_body  = 0.0
     total_range = 0.0
@@ -848,7 +898,7 @@ def compute_mt5_synced_orderflow_from_5m(df_5m):
     candle_ranges = []
     candle_strip  = []
 
-    for _, row in recent_5.iterrows():
+    for _, row in window_5.iterrows():
         o = float(row["Open"])
         h = float(row["High"])
         l = float(row["Low"])
@@ -869,20 +919,12 @@ def compute_mt5_synced_orderflow_from_5m(df_5m):
             candle_strip.append("⚪")
 
     cvd_5_pct = round((total_body / max(total_range, 1e-9)) * 100.0, 1)
-
-    # Agar live 5M candle abhi-abhi khuli hai (chhoti range), toh pichhli closed candle use karo
-    if candle_ranges[-1] >= (avg_rng * 0.30):
-        delta_pct = candle_deltas[-1]
-        active_rng = candle_ranges[-1]
-    else:
-        delta_pct = candle_deltas[-2]
-        active_rng = candle_ranges[-2]
-
-    vol_ratio = round(active_rng / avg_rng, 2)
+    delta_pct = candle_deltas[-1]
+    vol_ratio = round(candle_ranges[-1] / avg_rng, 2)
 
     bull_abs, bear_abs = False, False
     for idx in (-2, -1):
-        bar = recent_5.iloc[idx]
+        bar = window_5.iloc[idx]
         bo, bh, bl, bc = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"])
         brng = max(bh - bl, 1e-9)
         close_pos = (bc - bl) / brng
@@ -931,11 +973,12 @@ def get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot, df_5m=None):
         book_res = fetch_live_orderbook_heatmap(sym, live_spot, bin_sz, min_gap, min_dist, dec)
         orderflow_heatmap_cache[pair_name] = {"ts": now_ts, "book_res": book_res}
 
-    if df_5m is not None and len(df_5m) >= 6:
+    if df_5m is not None and len(df_5m) >= 7:
         flow_res = compute_mt5_synced_orderflow_from_5m(df_5m)
     else:
         flow_res = fetch_live_orderflow_delta(info.get("binance_symbol"))
 
+    src_tag = "TwelveData Spot · MT5 Synced" if ((not is_btc) and TWELVEDATA_API_KEY) else ("Deep 5000-Lvl Book · MT5 5M Synced" if is_btc else "PAXG Heatmap · MT5 5M Synced")
     snap = {
         "available": bool(book_res["ok"] or flow_res["ok"]),
         "book_ok": book_res["ok"],
@@ -950,7 +993,7 @@ def get_orderflow_and_heatmap_snapshot(pair_name, info, live_spot, df_5m=None):
         "bearish_absorption": flow_res["bearish_absorption"],
         "flow_label": flow_res["flow_label"],
         "candle_strip": flow_res.get("candle_strip", ""),
-        "source_note": "Deep 5000-Lvl Book · MT5 5M Synced" if is_btc else "PAXG Heatmap · MT5 5M Synced"
+        "source_note": src_tag
     }
     return snap
 
@@ -1016,41 +1059,102 @@ def _sync_live_bar_to_df(df, bucket_ts, o_val, h_val, l_val, c_val):
         df.loc[last_idx, "Close"] = float(c_val)
     return df
 
+def _fill_recent_5m_gap(df_5m, binance_symbol, bucket_5m, tv_spot):
+    """Agar fallback feed (jaise GC=F) 10-15 min delayed ho toh missing 5m bars fill karta hai taaki purani candles na khiskein."""
+    if df_5m is None or df_5m.empty or not binance_symbol:
+        return df_5m
+    last_ts = to_utc_timestamp(df_5m.index[-1])
+    gap_mins = (bucket_5m - last_ts).total_seconds() / 60.0
+    if gap_mins <= 5.5 or gap_mins > 45.0:
+        return df_5m
+    try:
+        rt_5m = fetch_binance_vision_ohlc(binance_symbol, "5m", 30)
+        rt_5m = sanitize_ohlc_dataframe(rt_5m, min_bars=5)
+        if rt_5m is None:
+            return df_5m
+        ref_close = float(rt_5m.iloc[-1]["Close"])
+        shift = (tv_spot - ref_close) if (tv_spot and tv_spot > 0) else (float(df_5m.iloc[-1]["Close"]) - ref_close)
+        if abs(shift) > (ref_close * 0.05):
+            shift = 0.0
+        missing_bars = rt_5m[(rt_5m.index > last_ts) & (rt_5m.index < pd.Timestamp(bucket_5m))].copy()
+        if not missing_bars.empty:
+            for col in ["Open", "High", "Low", "Close"]:
+                missing_bars[col] = missing_bars[col] + shift
+            df_5m = pd.concat([df_5m, missing_bars])
+            df_5m = df_5m[~df_5m.index.duplicated(keep="last")]
+            df_5m.sort_index(inplace=True)
+    except Exception:
+        pass
+    return df_5m
+
 def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
     now_ts     = time.time()
     now_utc    = get_utc_now()
     bucket_5m  = now_utc.replace(minute=(now_utc.minute // 5) * 5, second=0, microsecond=0)
     bucket_15m = now_utc.replace(minute=(now_utc.minute // 15) * 15, second=0, microsecond=0)
     bucket_1h  = now_utc.replace(minute=0, second=0, microsecond=0)
+    is_crypto  = info.get("is_crypto", False)
 
     raw_df_1h, raw_df_15m, raw_df_5m = None, None, None
+    data_source = None
+
     tv_future = DATA_EXECUTOR.submit(
         fetch_tradingview_live_candle_and_spot,
         info.get("tv_tickers", []),
         info.get("tv_screener", "cfd")
     )
 
-    if use_fast_cache and pair_name in ohlc_history_cache:
-        cached = ohlc_history_cache[pair_name]
-        if (now_ts - cached["ts"]) <= 45.0 and cached.get("bucket_ts") == bucket_5m:
-            raw_df_1h  = cached["raw_df_1h"].copy()
-            raw_df_15m = cached["raw_df_15m"].copy()
-            raw_df_5m  = cached["raw_df_5m"].copy()
+    cached = ohlc_history_cache.get(pair_name)
+    if use_fast_cache and cached is not None:
+        if cached.get("source") == "twelvedata":
+            # TwelveData Free-Tier Safe Cache: 5m/15m refresh once per 5-min bar, 1h once per 60-min bar
+            if cached.get("bucket_5m") == bucket_5m:
+                raw_df_5m  = cached["raw_df_5m"].copy()
+                raw_df_15m = cached["raw_df_15m"].copy()
+                data_source = "twelvedata"
+            if cached.get("bucket_1h") == bucket_1h:
+                raw_df_1h = cached["raw_df_1h"].copy()
+        elif (now_ts - cached["ts"]) <= 45.0 and cached.get("bucket_5m") == bucket_5m:
+            raw_df_1h   = cached["raw_df_1h"].copy()
+            raw_df_15m  = cached["raw_df_15m"].copy()
+            raw_df_5m   = cached["raw_df_5m"].copy()
+            data_source = cached.get("source", "fallback")
+
+    # 1. Exact Real-Time Spot Gold via TwelveData (5m fetched once/5m, 15m resampled from 5m, 1h fetched once/1h)
+    if (not is_crypto) and TWELVEDATA_API_KEY and (raw_df_5m is None or raw_df_15m is None or raw_df_1h is None):
+        f_5m = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "5m", 450) if (raw_df_5m is None or raw_df_15m is None) else None
+        f_1h = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "1h", 240) if (raw_df_1h is None) else None
+
+        if f_5m is not None:
+            td_5m = sanitize_ohlc_dataframe(f_5m.result(), min_bars=50)
+            if td_5m is not None:
+                raw_df_5m = td_5m
+                rs_15m = td_5m.resample("15min").agg({
+                    "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+                }).dropna()
+                raw_df_15m = sanitize_ohlc_dataframe(rs_15m, min_bars=40)
+                data_source = "twelvedata"
+
+        if f_1h is not None:
+            td_1h = sanitize_ohlc_dataframe(f_1h.result(), min_bars=40)
+            if td_1h is not None:
+                raw_df_1h = td_1h
+
+        if raw_df_1h is not None and raw_df_15m is not None and raw_df_5m is not None:
+            ohlc_history_cache[pair_name] = {
+                "ts": now_ts,
+                "source": "twelvedata",
+                "bucket_5m": bucket_5m,
+                "bucket_1h": bucket_1h,
+                "raw_df_1h": raw_df_1h.copy(),
+                "raw_df_15m": raw_df_15m.copy(),
+                "raw_df_5m": raw_df_5m.copy()
+            }
 
     if raw_df_1h is None or raw_df_15m is None or raw_df_5m is None:
-        h1_limit  = 240
-        is_crypto = info.get("is_crypto", False)
+        h1_limit = 240
 
-        # 1. Optional exact Spot Gold feed via TwelveData (agar API key set ho)
-        if (not is_crypto) and TWELVEDATA_API_KEY:
-            f_1h  = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "1h", h1_limit)
-            f_15m = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "15m", 180)
-            f_5m  = DATA_EXECUTOR.submit(fetch_twelvedata_spot_ohlc, pair_name, "5m", 160)
-            raw_df_1h  = f_1h.result()
-            raw_df_15m = f_15m.result()
-            raw_df_5m  = f_5m.result()
-
-        # 2. Forex / Gold (XAU/USD): Real Gold (GC=F) ko PAXGUSDT se pehle priority dein taaki MT5 candles se match rahe
+        # 2. Forex / Gold Fallback (GC=F)
         if (not is_crypto) and (raw_df_1h is None or raw_df_15m is None or raw_df_5m is None):
             for yf_sym in info.get("yf_symbols", []):
                 try:
@@ -1065,6 +1169,7 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
                         age_5m = (now_utc - to_utc_timestamp(c_5m.index[-1])).total_seconds() / 60.0
                         if (not is_forex_market_open()) or age_5m <= 35.0:
                             raw_df_1h, raw_df_15m, raw_df_5m = c_1h, c_15m, c_5m
+                            data_source = "yfinance"
                             break
                 except Exception:
                     continue
@@ -1078,8 +1183,9 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
             raw_df_1h  = f_1h.result()
             raw_df_15m = f_15m.result()
             raw_df_5m  = f_5m.result()
+            data_source = "coinbase"
 
-        # 4. Binance fallback (BTC ya agar Gold ka GC=F unavailable ho)
+        # 4. Binance fallback
         if (raw_df_1h is None or raw_df_15m is None or raw_df_5m is None) and info.get("binance_symbol"):
             sym = info["binance_symbol"]
             f_1h  = DATA_EXECUTOR.submit(fetch_binance_vision_ohlc, sym, "1h", h1_limit)
@@ -1088,6 +1194,7 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
             raw_df_1h  = f_1h.result()
             raw_df_15m = f_15m.result()
             raw_df_5m  = f_5m.result()
+            data_source = "binance"
 
         # 5. Final yfinance fallback
         if raw_df_1h is None or raw_df_15m is None or raw_df_5m is None:
@@ -1102,6 +1209,7 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
                     c_5m  = sanitize_ohlc_dataframe(r_5m, min_bars=50)
                     if c_1h is not None and c_15m is not None and c_5m is not None:
                         raw_df_1h, raw_df_15m, raw_df_5m = c_1h, c_15m, c_5m
+                        data_source = "yfinance"
                         break
                 except Exception:
                     continue
@@ -1114,7 +1222,9 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
 
         ohlc_history_cache[pair_name] = {
             "ts": now_ts,
-            "bucket_ts": bucket_5m,
+            "source": data_source or "fallback",
+            "bucket_5m": bucket_5m,
+            "bucket_1h": bucket_1h,
             "raw_df_1h": raw_df_1h.copy(),
             "raw_df_15m": raw_df_15m.copy(),
             "raw_df_5m": raw_df_5m.copy()
@@ -1138,7 +1248,10 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
                 df_15m[col] = df_15m[col] + live_basis
                 df_1h[col]  = df_1h[col] + live_basis
 
-        if info.get("is_crypto", False) or is_forex_market_open():
+        if is_crypto or is_forex_market_open():
+            if data_source == "yfinance":
+                df_5m = _fill_recent_5m_gap(df_5m, info.get("binance_symbol"), bucket_5m, tv_spot)
+
             mem_pair = mt5_candle_memory[pair_name]
             mem_pair["5m"][pd.Timestamp(bucket_5m)]   = (tv_data["o5"],  tv_data["h5"],  tv_data["l5"],  tv_data["c5"])
             mem_pair["15m"][pd.Timestamp(bucket_15m)] = (tv_data["o15"], tv_data["h15"], tv_data["l15"], tv_data["c15"])
@@ -1151,18 +1264,19 @@ def get_roadmap_3tf_spot_data(pair_name, info, use_fast_cache=True):
                         mem_pair[tf_key].pop(ok, None)
 
             for ts_k, (mo, mh, ml, mc) in sorted(mem_pair["5m"].items()):
-                if ts_k in df_5m.index or ts_k > df_5m.index[-1]:
+                if ts_k >= df_5m.index[0]:
                     df_5m = _sync_live_bar_to_df(df_5m, ts_k, mo, mh, ml, mc)
             for ts_k, (mo, mh, ml, mc) in sorted(mem_pair["15m"].items()):
-                if ts_k in df_15m.index or ts_k > df_15m.index[-1]:
+                if ts_k >= df_15m.index[0]:
                     df_15m = _sync_live_bar_to_df(df_15m, ts_k, mo, mh, ml, mc)
             for ts_k, (mo, mh, ml, mc) in sorted(mem_pair["1h"].items()):
-                if ts_k in df_1h.index or ts_k > df_1h.index[-1]:
+                if ts_k >= df_1h.index[0]:
                     df_1h = _sync_live_bar_to_df(df_1h, ts_k, mo, mh, ml, mc)
 
             df_5m  = _sync_live_bar_to_df(df_5m,  bucket_5m,  tv_data["o5"],  tv_data["h5"],  tv_data["l5"],  tv_spot)
             df_15m = _sync_live_bar_to_df(df_15m, bucket_15m, tv_data["o15"], tv_data["h15"], tv_data["l15"], tv_spot)
             df_1h  = _sync_live_bar_to_df(df_1h,  bucket_1h,  tv_data["o60"], tv_data["h60"], tv_data["l60"], tv_spot)
+            save_mt5_candle_memory()
 
         live_spot_price = tv_spot
     else:
@@ -2633,6 +2747,7 @@ def scan_markets():
 
 if __name__ == "__main__":
     print("Starting Strategy 1 Bot ($100 Risk / Max 1 Trade/Day)...", flush=True)
+    load_mt5_candle_memory()
     flush_old_telegram_updates()
     threading.Thread(target=fetch_live_economic_calendar, daemon=True).start()
 
