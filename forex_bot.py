@@ -54,7 +54,7 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=10)
 
 # =====================================================================
-# 1. CONFIGURATION (FINAL VERIFIED MATCH-TRADER COMPETITION AUTO-BOT)
+# 1. CONFIGURATION (COMPETITION WINNING EDITION · MATCH-TRADER v1)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
@@ -72,7 +72,7 @@ DAILY_STOP_LOSS_USD  = 5000.0
 OVERALL_MAX_LOSS_USD = 10000.0
 DRAWDOWN_SAFETY_BUF  = 250.0
 
-# Target-First Achievable TP + Matched Tight SL Settings (Unchanged)
+# Target-First Achievable TP + Matched Tight SL Settings
 MIN_RR_RATIO         = 1.30
 TARGET_RR_RATIO      = 1.50
 BE_TRIGGER_TP_PCT    = 0.60
@@ -91,9 +91,9 @@ ASSETS = {
         "decimals": 2,
         "spread_cost": 0.30,
         "min_sl_dist": 2.00,
-        "max_sl_dist": 8.00,
-        "min_tp_dist": 3.50,
-        "max_achievable_tp": 11.00,
+        "max_sl_dist": 14.00,        # Upgraded for Gold ~$3,600+ volatility
+        "min_tp_dist": 4.00,
+        "max_achievable_tp": 22.00,  # Prevents ATR deadlock in NY session
         "min_lot": 0.01,
         "max_lot": 15.00,
         "is_crypto": False
@@ -112,9 +112,9 @@ ASSETS = {
         "decimals": 2,
         "spread_cost": 22.00,
         "min_sl_dist": 140.00,
-        "max_sl_dist": 650.00,
+        "max_sl_dist": 900.00,       # Upgraded for NY BTC swings
         "min_tp_dist": 240.00,
-        "max_achievable_tp": 950.00,
+        "max_achievable_tp": 1450.00,
         "min_lot": 0.01,
         "max_lot": 15.00,
         "is_crypto": True
@@ -129,6 +129,7 @@ macro_cache          = {"ts": 0.0, "data": None}
 btc_micro_cache      = {"ts": 0.0, "data": None}
 news_cache           = {"ts": 0.0, "events": []}
 last_signal_candle   = {k: None for k in ASSETS}
+last_skip_reason     = {k: "Initializing scanner..." for k in ASSETS}
 pair_cooldown_until  = {k: datetime.min.replace(tzinfo=timezone.utc) for k in ASSETS}
 last_update_id       = 0
 
@@ -446,7 +447,6 @@ def send_tg_photo(caption_html, img_buf, target_chat_id=CHAT_ID):
     photo_bytes = img_buf.getvalue()
     plain_cap   = strip_html_tags(caption_html)
     try:
-        # 1. Try Photo + HTML Caption (if fits Telegram's 1024-char limit)
         if len(caption_html) <= 1020:
             r = TELEGRAM_SESSION.post(
                 url,
@@ -458,7 +458,6 @@ def send_tg_photo(caption_html, img_buf, target_chat_id=CHAT_ID):
                 return
             print(f"TG HTML Caption Rejected ({r.status_code}): {r.text[:150]}", flush=True)
 
-        # 2. Fallback: Photo + Plain-Text Caption (keeps text right below photo)
         if len(plain_cap) <= 1020:
             r2 = TELEGRAM_SESSION.post(
                 url,
@@ -469,7 +468,6 @@ def send_tg_photo(caption_html, img_buf, target_chat_id=CHAT_ID):
             if r2.status_code == 200 and r2.json().get("ok"):
                 return
 
-        # 3. Long report (>1020 chars, e.g. /gold full analysis): Photo + Full Message right below
         TELEGRAM_SESSION.post(
             url,
             data={"chat_id": target_chat_id},
@@ -699,7 +697,7 @@ def detect_swings(df, left=2, right=2):
     return sw_h, sw_l
 
 # =====================================================================
-# 6. MASTER SMC ENGINE (UNCHANGED STRATEGY · SAFE HTML TEXT)
+# 6. MASTER SMC ENGINE
 # =====================================================================
 def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     atr_15m = max(compute_atr(df_15m, 14), 1e-6)
@@ -789,14 +787,14 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
         nxt_body = float(sub_15["Close"].iloc[i + 1] - sub_15["Open"].iloc[i + 1])
         future_bars = sub_15.iloc[i + 2:]
 
-        if c < o and nxt_body > (atr_15m * 0.90):
+        if c < o and nxt_body > (atr_15m * 0.85):
             broken_below = any(future_bars["Close"] < l)
             if not broken_below and spot >= l:
                 bull_obs.append({"top": round(h, dec), "bot": round(l, dec), "ts": sub_15.index[i]})
             elif broken_below and spot < l:
                 bear_breakers.append({"top": round(h, dec), "bot": round(l, dec), "ts": sub_15.index[i]})
 
-        if c > o and (-nxt_body) > (atr_15m * 0.90):
+        if c > o and (-nxt_body) > (atr_15m * 0.85):
             broken_above = any(future_bars["Close"] > h)
             if not broken_above and spot <= h:
                 bear_obs.append({"top": round(h, dec), "bot": round(l, dec), "ts": sub_15.index[i]})
@@ -812,10 +810,10 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     rec6_hi = float(df_5m.iloc[-7:-1]["High"].max())
 
     def _tapped_bull(z):
-        return bool(z and rec6_lo <= (z["top"] + atr_5m * 0.45) and c0_close >= z["bot"])
+        return bool(z and rec6_lo <= (z["top"] + atr_5m * 0.50) and c0_close >= z["bot"])
 
     def _tapped_bear(z):
-        return bool(z and rec6_hi >= (z["bot"] - atr_5m * 0.45) and c0_close <= z["top"])
+        return bool(z and rec6_hi >= (z["bot"] - atr_5m * 0.50) and c0_close <= z["top"])
 
     tapped_bull_poi = _tapped_bull(nearest_bull_ob) or _tapped_bull(nearest_bull_bb)
     tapped_bear_poi = _tapped_bear(nearest_bear_ob) or _tapped_bear(nearest_bear_bb)
@@ -876,7 +874,7 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     }
 
 # =====================================================================
-# 7. MASTER ICT ENGINE (UNCHANGED STRATEGY · SAFE HTML TEXT)
+# 7. MASTER ICT ENGINE
 # =====================================================================
 def fetch_live_smt_divergence(pair_key, df_5m):
     cached = smt_cache.get(pair_key)
@@ -989,7 +987,7 @@ def compute_master_ict(df_5m, df_15m, spot, dec=2, is_crypto=False, smt_data=Non
     mo_pos = "🟢 Above Midnight Open" if spot >= midnight_open else "🔴 Below Midnight Open"
 
     sub_5   = df_5m.iloc[-55:-1]
-    min_gap = atr_5m * 0.18
+    min_gap = atr_5m * 0.16
     bull_fvgs, bear_fvgs   = [], []
     bull_ifvgs, bear_ifvgs = [], []
 
@@ -1024,8 +1022,8 @@ def compute_master_ict(df_5m, df_15m, spot, dec=2, is_crypto=False, smt_data=Non
     near_bull_ifvg = min(bull_ifvgs, key=lambda g: abs(spot - g["ce"])) if bull_ifvgs else None
     near_bear_ifvg = min(bear_ifvgs, key=lambda g: abs(g["ce"] - spot)) if bear_ifvgs else None
 
-    bull_fvg_fresh  = bool(any(g["bars_ago"] <= 4 for g in bull_fvgs))
-    bear_fvg_fresh  = bool(any(g["bars_ago"] <= 4 for g in bear_fvgs))
+    bull_fvg_fresh  = bool(any(g["bars_ago"] <= 5 for g in bull_fvgs))
+    bear_fvg_fresh  = bool(any(g["bars_ago"] <= 5 for g in bear_fvgs))
     bull_ifvg_fresh = bool(near_bull_ifvg and (spot - near_bull_ifvg["top"]) <= atr_5m * 2.5)
     bear_ifvg_fresh = bool(near_bear_ifvg and (near_bear_ifvg["bot"] - spot) <= atr_5m * 2.5)
 
@@ -1093,7 +1091,7 @@ def compute_master_ict(df_5m, df_15m, spot, dec=2, is_crypto=False, smt_data=Non
     }
 
 # =====================================================================
-# 8. QUANT ENGINES (UNCHANGED)
+# 8. QUANT ENGINES
 # =====================================================================
 def compute_regime_metrics(df_5m):
     closes = df_5m["Close"].tail(96).values.astype(float)
@@ -1225,7 +1223,7 @@ def fetch_btc_microstructure(df_5m_btc):
     else:
         oi_matrix, oi_bias = "⚪ Neutral OI", 0
 
-    cb_bias = +1 if cb_premium_usd >= 15.0 else (-1 if cb_premium_usd <= -15.0 else 0)
+    cb_bias = +1 if cb_premium_usd >= 20.0 else (-1 if cb_premium_usd <= -20.0 else 0)
     data = {
         "cb_premium_usd": cb_premium_usd,
         "funding_pct": funding_pct,
@@ -1347,7 +1345,7 @@ def fetch_gold_macro_lead_lag(live_gold_spot):
     return data
 
 # =====================================================================
-# 9. COMPETITION DRAWDOWN GUARD + TARGET-FIRST ACHIEVABLE TP/SL ENGINE
+# 9. COMPETITION DRAWDOWN GUARD + FIXED TARGET-FIRST TP/SL ENGINE
 # =====================================================================
 def get_available_trade_risk():
     open_risk   = sum(t["risk_usd"] for t in open_trades if not t.get("be_locked"))
@@ -1375,6 +1373,12 @@ def calc_lot_size(pair_key, sl_dist, risk_budget_usd):
     return lot, actual_risk
 
 def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
+    """
+    FIXED TARGET-FIRST LOGIC (No ATR Deadlock):
+    1. Dynamic realistic TP bounds tailored for Gold $3,600+ & BTC $60,000+ volatility.
+    2. Finds nearest achievable front-run structural magnet (BSL/SSL, VAH/VAL, POC, VWAP, OB/Breaker, Wall).
+    3. Sizes tight SL matched to that achievable TP (min 1:1.30 RR) + Auto 60% BE.
+    """
     info  = snap["info"]
     dec   = info["decimals"]
     atr   = snap["atr_5m"]
@@ -1384,9 +1388,11 @@ def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
     ict   = snap["ict"]
     opt   = snap["options"]
 
-    front_run   = max(atr * 0.18, info["spread_cost"] * 1.6)
-    min_tp_dist = max(info["min_tp_dist"], info["min_sl_dist"] * MIN_RR_RATIO, atr * 1.45)
-    max_tp_dist = min(info["max_achievable_tp"], max(atr * 3.4, min_tp_dist * 1.5))
+    front_run   = max(atr * 0.15, info["spread_cost"] * 1.5)
+    # Prevent ATR spike from ever pushing min_tp_dist above max_achievable_tp
+    atr_min_tp  = min(atr * 1.35, info["max_achievable_tp"] * 0.55)
+    min_tp_dist = max(info["min_tp_dist"], info["min_sl_dist"] * MIN_RR_RATIO, atr_min_tp)
+    max_tp_dist = max(min(info["max_achievable_tp"], max(atr * 3.5, min_tp_dist * 1.6)), min_tp_dist * 1.35)
 
     raw_levels  = []
     major_walls = []
@@ -1432,12 +1438,12 @@ def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
             raw_levels.append(("Front-Run Put Wall", opt["put_wall"]))
             major_walls.append(("Options Put Wall", opt["put_wall"]))
 
-    for _, w_lvl in major_walls:
+    for w_name, w_lvl in major_walls:
         if w_lvl is None:
             continue
         dist_to_wall = (w_lvl - entry) if direction == "BUY" else (entry - w_lvl)
-        if 0 < dist_to_wall < min_tp_dist:
-            return None
+        if 0 < dist_to_wall < (min_tp_dist * 0.90):
+            return None, f"Opposing {w_name} bilkul saamne ({fmt(dist_to_wall, dec)})"
 
     valid_targets = []
     for label, lvl in raw_levels:
@@ -1458,7 +1464,7 @@ def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
 
     max_allowed_sl = min(tp_dist / MIN_RR_RATIO, info["max_sl_dist"])
     if max_allowed_sl < info["min_sl_dist"]:
-        return None
+        return None, f"TP ({fmt(tp_dist, dec)}) chhota hai min SL ke liye"
 
     if direction == "BUY":
         sw3_sl    = float(df_5m.iloc[-4:-1]["Low"].min()) - (atr * 0.14)
@@ -1481,12 +1487,12 @@ def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
     elif trig_dist < info["min_sl_dist"]:
         chosen_sl_dist = info["min_sl_dist"]
     else:
-        return None
+        return None, f"Overextended candle (SL {fmt(trig_dist, dec)} > Max {fmt(max_allowed_sl, dec)} for TP {fmt(tp_dist, dec)})"
 
     sl_dist   = round(chosen_sl_dist, dec)
     actual_rr = round(tp_dist / max(sl_dist, 1e-9), 2)
     if actual_rr < MIN_RR_RATIO:
-        return None
+        return None, f"RR ({actual_rr:.2f}) < {MIN_RR_RATIO:.2f}"
 
     sl_price = round(entry - sl_dist, dec) if direction == "BUY" else round(entry + sl_dist, dec)
     be_dist  = round(tp_dist * BE_TRIGGER_TP_PCT, dec)
@@ -1494,7 +1500,7 @@ def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
 
     lot, risk_usd = calc_lot_size(snap["pair_key"], sl_dist, risk_budget_usd)
     if lot is None:
-        return None
+        return None, f"Lot size limits ke bahar (SL {fmt(sl_dist, dec)})"
 
     reward_usd = round(risk_usd * actual_rr, 2)
     return {
@@ -1508,7 +1514,7 @@ def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
         "lot": lot,
         "risk_usd": risk_usd,
         "reward_usd": reward_usd
-    }
+    }, "READY"
 
 def build_full_master_snapshot(pair_key):
     info = ASSETS[pair_key]
@@ -1550,10 +1556,11 @@ def build_full_master_snapshot(pair_key):
 
 def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
     """
-    3-Mode Master Signal Engine (100% Intact):
-    1. SMC Only   -> Trade
-    2. ICT Only   -> Trade
-    3. SMC + ICT  -> Trade (A++ Confluence / Hybrid)
+    Competition-Ready 3-Mode Master Signal Engine:
+    1. SMC Only   -> Trade (No silent CHOP or -1 noise blocks)
+    2. ICT Only   -> Trade (No silent CHOP or -1 noise blocks)
+    3. SMC + ICT  -> Trade (Even catches Discount/Premium reversals on 1H RANGING)
+    Returns: (signal_dict_or_None, reason_text)
     """
     info  = snap["info"]
     dec   = info["decimals"]
@@ -1562,37 +1569,38 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
     atr   = snap["atr_5m"]
     smc   = snap["smc"]
     ict   = snap["ict"]
-    reg   = snap["regime"]
     amt   = snap["amt"]
     extra = snap["extra"]
 
     if not ict["kz"]["active"]:
-        return None
-    news_ok, _ = is_usd_news_clear()
+        return None, f"Session OFF ({ict['kz']['killzone']})"
+    news_ok, news_title = is_usd_news_clear()
     if not news_ok:
-        return None
-
-    h1_bias = smc["h1_bias"]
-    if h1_bias not in ("BULLISH", "BEARISH"):
-        return None
+        return None, f"High-Impact USD News Guard ({news_title})"
 
     c0 = df_5m.iloc[-2]
     o0, h0, l0, cl0 = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
     rng0      = max(h0 - l0, 1e-9)
     body_r    = abs(cl0 - o0) / rng0
     close_pos = (cl0 - l0) / rng0
-    if body_r < 0.45 or rng0 > (atr * 2.1):
-        return None
+    if body_r < 0.40:
+        return None, f"Weak 5M candle body ({body_r*100:.0f}% < 40%)"
+    if rng0 > (atr * 2.6):
+        return None, f"Climax spike candle ({rng0/atr:.1f}x ATR)"
+
+    h1_bias = smc["h1_bias"]
+    is_ranging_rev = (h1_bias == "RANGING")
 
     smc_triggers, smc_confirms = [], []
     ict_triggers, ict_confirms = [], []
     direction = None
 
-    if h1_bias == "BULLISH" and cl0 > o0 and close_pos >= 0.60:
-        if smc["pos_pct"] > 78.0 and amt["state"] != "ACCEPT_ABOVE":
-            return None
-        if extra["score"] < 0:
-            return None
+    # ==================== BUY SIDE ====================
+    if cl0 > o0 and close_pos >= 0.58 and (h1_bias == "BULLISH" or (is_ranging_rev and smc["pos_pct"] <= 46.0)):
+        if smc["pos_pct"] > 80.0 and amt["state"] != "ACCEPT_ABOVE":
+            return None, f"Extreme Premium ({smc['pos_pct']:.0f}%) — BUY skip"
+        if extra["score"] <= -2:
+            return None, f"Strong Bearish Macro/OI Headwind (score {extra['score']})"
 
         if smc["tapped_bull_poi"]:
             smc_triggers.append("SMC: 15M Bullish OB / Breaker Tap")
@@ -1616,11 +1624,12 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 
         direction = "BUY"
 
-    elif h1_bias == "BEARISH" and cl0 < o0 and close_pos <= 0.40:
-        if smc["pos_pct"] < 22.0 and amt["state"] != "ACCEPT_BELOW":
-            return None
-        if extra["score"] > 0:
-            return None
+    # ==================== SELL SIDE ====================
+    elif cl0 < o0 and close_pos <= 0.42 and (h1_bias == "BEARISH" or (is_ranging_rev and smc["pos_pct"] >= 54.0)):
+        if smc["pos_pct"] < 20.0 and amt["state"] != "ACCEPT_BELOW":
+            return None, f"Extreme Discount ({smc['pos_pct']:.0f}%) — SELL skip"
+        if extra["score"] >= 2:
+            return None, f"Strong Bullish Macro/OI Tailwind (score {extra['score']})"
 
         if smc["tapped_bear_poi"]:
             smc_triggers.append("SMC: 15M Bearish OB / Breaker Tap")
@@ -1645,7 +1654,7 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
         direction = "SELL"
 
     if not direction:
-        return None
+        return None, f"Waiting candle aligned with 1H {h1_bias} (Pos: {smc['pos_pct']:.0f}%)"
 
     smc_full    = bool(smc_triggers and smc_confirms)
     ict_full    = bool(ict_triggers and ict_confirms)
@@ -1664,15 +1673,18 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
         setup_source, setup_badge = "SMC + ICT", "⚡ SMC + ICT HYBRID"
         reasons = (smc_triggers[:1] + ict_triggers[:1]) + (smc_confirms[:1] + ict_confirms[:1])
     else:
-        return None
+        trig_cnt = len(smc_triggers) + len(ict_triggers)
+        conf_cnt = len(smc_confirms) + len(ict_confirms)
+        return None, f"{direction} candle OK, waiting Trigger ({trig_cnt}) + 5M Confirm ({conf_cnt})"
 
-    if reg["mode"] == "CHOP" and setup_source != "SMC + ICT":
-        return None
+    # If 1H is RANGING, require combined SMC + ICT reversal confluence for safety
+    if is_ranging_rev and setup_source != "SMC + ICT":
+        return None, f"1H RANGING — single {setup_source} skipped (SMC+ICT combo chahiye)"
 
     entry = round(spot, dec)
-    plan  = build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd)
+    plan, plan_reason = build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd)
     if plan is None:
-        return None
+        return None, f"{setup_source} {direction} mila par TP/SL Guard ne roka: {plan_reason}"
 
     sb_tag = " · SILVER BULLET" if ict["kz"]["silver_bullet"] != "Inactive" else ""
     return {
@@ -1684,10 +1696,10 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
         "entry": entry,
         **plan,
         "reasons": reasons[:4]
-    }
+    }, f"✅ EXECUTED {setup_source} {direction}"
 
 # =====================================================================
-# 10. MASTER CHART (UNCHANGED)
+# 10. MASTER CHART
 # =====================================================================
 def generate_master_chart(snap, signal=None):
     try:
@@ -1813,7 +1825,7 @@ def generate_master_chart(snap, signal=None):
         return None
 
 # =====================================================================
-# 11. TELEGRAM MESSAGES, REPORTS & COMMANDS (100% ESCAPED HTML)
+# 11. TELEGRAM MESSAGES, REPORTS & COMMANDS (INCLUDING /why)
 # =====================================================================
 def _zone_txt(z, dec):
     return f"<code>{fmt(z['bot'], dec)}–{fmt(z['top'], dec)}</code>" if z else "None"
@@ -1915,6 +1927,23 @@ def send_analysis_report(pair_key, section="ALL"):
     buf = generate_master_chart(snap)
     send_tg_photo(format_analysis_caption(snap, section=section), buf)
 
+def send_why_report():
+    lines = ["🔎 <b>LIVE SCANNER DIAGNOSTIC (/why)</b>\n"]
+    avail = get_available_trade_risk()
+    for p_key, p_info in ASSETS.items():
+        snap = build_full_master_snapshot(p_key)
+        if snap is None:
+            lines.append(f"• <b>{p_info['mt5_name']}:</b> Data fetch pending")
+            continue
+        _, reason = evaluate_master_smc_ict_signal(snap, max(avail, RISK_PER_TRADE_USD))
+        last_skip_reason[p_key] = reason
+        lines.append(
+            f"• <b>{p_info['mt5_name']}</b> (<code>{fmt(snap['spot'], p_info['decimals'])}</code> | 5M ATR: <code>{fmt(snap['atr_5m'], p_info['decimals'])}</code>)\n"
+            f"  └ <b>Status:</b> {esc(reason)}"
+        )
+    lines.append(f"\n🛡️ <b>Available Risk Budget:</b> <code>${avail:,.0f}</code> | 🕒 {ist_now().strftime('%I:%M %p IST')}")
+    send_tg_message("\n".join(lines))
+
 def send_backtest_summary():
     tot  = len(closed_trades)
     wins = sum(1 for t in closed_trades if t["result"] == "WIN")
@@ -1955,8 +1984,9 @@ def send_status():
         f"📉 <b>Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> (Max Loss: -$5,000)\n"
         f"📉 <b>Overall PnL:</b> <code>${total_pnl:+,.2f}</code> (Max Loss: -$10,000)\n"
         f"🔢 <b>Trades Today:</b> {trades_today} (Unlimited Setups) | <b>Open:</b> {len(open_trades)}\n"
-        f"🕒 <b>Sessions:</b> London + New York Only (Asia OFF)\n\n"
-        f"⚡ Commands: <code>/gold</code>, <code>/btc</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/reset</code>"
+        f"🔎 <b>Gold:</b> {esc(last_skip_reason.get('XAU/USD', 'Scanning'))}\n"
+        f"🔎 <b>BTC:</b> {esc(last_skip_reason.get('BTC/USD', 'Scanning'))}\n\n"
+        f"⚡ Commands: <code>/gold</code>, <code>/btc</code>, <code>/why</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/reset</code>"
     )
     send_tg_message(msg)
 
@@ -1991,6 +2021,8 @@ def check_commands():
             txt = msg.get("text", "").strip().lower()
             if txt in ["/status", "status", "/start", "start"]:
                 send_status()
+            elif txt in ["/why", "why", "/scan", "scan"]:
+                send_why_report()
             elif txt in ["/backtest", "backtest", "/report", "report"]:
                 send_backtest_summary()
             elif txt in ["/reset", "reset"]:
@@ -2092,28 +2124,34 @@ def scan_markets():
     for pair_key, info in ASSETS.items():
         check_commands()
         if (not info["is_crypto"]) and (not is_gold_market_open()):
+            last_skip_reason[pair_key] = "Weekend Closed"
             continue
 
         snap = build_full_master_snapshot(pair_key)
         if snap is None:
+            last_skip_reason[pair_key] = "Data feed retry"
             continue
 
         manage_open_trades(pair_key, snap["df_5m"], snap["spot"], info["decimals"])
 
         avail_risk = get_available_trade_risk()
         if avail_risk <= 0:
+            last_skip_reason[pair_key] = "Drawdown Guard Locked (-$5k Daily / -$10k Overall)"
             continue
 
         if any(t["pair_key"] == pair_key for t in open_trades):
+            last_skip_reason[pair_key] = "Trade already open on this pair"
             continue
         if utc_now() < pair_cooldown_until[pair_key]:
+            last_skip_reason[pair_key] = "Post-trade cooldown (10–15 min)"
             continue
 
         closed_ts = snap["df_5m"].index[-2]
         if last_signal_candle[pair_key] == closed_ts:
             continue
 
-        sig = evaluate_master_smc_ict_signal(snap, avail_risk)
+        sig, reason = evaluate_master_smc_ict_signal(snap, avail_risk)
+        last_skip_reason[pair_key] = reason
         if sig:
             last_signal_candle[pair_key] = closed_ts
             trades_today += 1
@@ -2140,18 +2178,17 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res), buf)
 
 if __name__ == "__main__":
-    print("Starting Verified Match-Trader Competition Auto-Bot (London + NY Only)...", flush=True)
+    print("Starting Upgraded Match-Trader Competition Auto-Bot...", flush=True)
     flush_old_updates()
     acct_check = mt_check_account()
 
     send_tg_message(
-        "⚡ <b>COMPETITION AUTO-BOT ACTIVE (MATCH-TRADER v1 + TELEGRAM)</b>\n"
+        "⚡ <b>COMPETITION AUTO-BOT UPGRADED & ACTIVE (MATCH-TRADER v1)</b>\n"
         f"• <b>Match-Trader Status:</b> {esc(acct_check['status'])}\n"
+        "• <b>Fixes Applied:</b> Gold/BTC Volatility Cap Upgraded · No ATR Deadlock · No CHOP/-1 Noise Blocks · 1H Range Reversal Active\n"
         "• <b>Markets:</b> XAUUSD & BTCUSD (London + NY Only · Asia OFF)\n"
-        "• <b>Trade Limit:</b> Unlimited Setups (SMC | ICT | SMC+ICT)\n"
-        "• <b>Risk Guard:</b> $2,000/Trade · Daily Max Loss -$5,000 · Overall -$10,000\n"
-        "• <b>TP/SL:</b> Target-First Achievable TP + Matched Tight SL + Auto 60% BE\n"
-        "• <b>Commands:</b> <code>/gold</code>, <code>/btc</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/status</code>, <code>/reset</code>"
+        "• <b>Risk Guard:</b> $2,000/Trade · Unlimited Setups · Daily -$5k / Overall -$10k\n"
+        "• <b>Commands:</b> <code>/why</code>, <code>/gold</code>, <code>/btc</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/status</code>, <code>/reset</code>"
     )
 
     start_ts  = time.time()
