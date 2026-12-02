@@ -1,7 +1,9 @@
 import os
 import io
+import re
 import csv
 import sys
+import html
 import time
 import uuid
 import threading
@@ -54,8 +56,6 @@ EXECUTOR = ThreadPoolExecutor(max_workers=10)
 # =====================================================================
 # 1. CONFIGURATION (FINAL VERIFIED MATCH-TRADER COMPETITION AUTO-BOT)
 # =====================================================================
-# GitHub Secrets mein save karna best hai; agar direct paste karna ho toh
-# quotes ke andar apna token daal dein (public repo par kabhi token commit na karein).
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
 TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY") or ""  # Optional free key
@@ -70,7 +70,7 @@ STARTING_CAPITAL_USD = 100000.0
 RISK_PER_TRADE_USD   = 2000.0
 DAILY_STOP_LOSS_USD  = 5000.0
 OVERALL_MAX_LOSS_USD = 10000.0
-DRAWDOWN_SAFETY_BUF  = 250.0   # Slippage cushion so -$5k daily / -$10k overall never breaches
+DRAWDOWN_SAFETY_BUF  = 250.0
 
 # Target-First Achievable TP + Matched Tight SL Settings (Unchanged)
 MIN_RR_RATIO         = 1.30
@@ -159,7 +159,6 @@ def _mt_headers(with_idempotency=False):
     return hdr
 
 def mt_check_account():
-    """GET /v1/account se live connection aur trading permission verify karta hai."""
     if not AUTO_TRADE_ENABLED:
         return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "equity": None, "access": "OFF"}
     if not _is_mt_token_ready():
@@ -180,17 +179,12 @@ def mt_check_account():
         if r.status_code == 401:
             return {"ok": False, "status": "❌ 401 Invalid/Expired Token", "equity": None, "access": "401"}
         if r.status_code == 403:
-            return {"ok": False, "status": "⚠️ 403 Account Read Scope Missing (Trading may still work)", "equity": None, "access": "403"}
+            return {"ok": False, "status": "⚠️ 403 Account Read Scope Missing", "equity": None, "access": "403"}
         return {"ok": False, "status": f"⚠️ API Status {r.status_code}", "equity": None, "access": str(r.status_code)}
     except Exception as e:
         return {"ok": False, "status": f"⚠️ Connection Error: {str(e)[:80]}", "equity": None, "access": "ERR"}
 
 def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, dec=2, comment="MasterBot"):
-    """
-    Verified Match-Trader Endpoint: POST /v1/positions
-    Body: symbol, side, volume, tpPrice, slPrice, comment
-    Header: Authorization: Bearer <token>, Idempotency-Key: <uuid>
-    """
     if not AUTO_TRADE_ENABLED:
         return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "position_id": None}
     if not _is_mt_token_ready():
@@ -232,7 +226,6 @@ def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, d
                     pos_id = txt
             return {"ok": True, "status": f"✅ AUTO-EXECUTED (ID: {pos_id or 'OK'})", "position_id": pos_id}
 
-        # Parse RFC 9457 Problem Details error cleanly
         err_msg = (r.text or "")[:150]
         try:
             err_j = r.json()
@@ -245,10 +238,6 @@ def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, d
         return {"ok": False, "status": f"❌ API Error: {str(e)[:120]}", "position_id": None}
 
 def mt_move_sl_to_breakeven(position_id, entry_price, dec=2):
-    """
-    Verified Match-Trader Endpoint: PATCH /v1/positions/{id}
-    Partial Update: Sirf slPrice bhejne se tpPrice untouched rehta hai.
-    """
     if not AUTO_TRADE_ENABLED or not _is_mt_token_ready() or not position_id:
         return {"ok": False, "status": "Manual BE Required (No Position ID)"}
 
@@ -407,8 +396,14 @@ def is_usd_news_clear():
     return True, "Clear"
 
 # =====================================================================
-# 4. TELEGRAM HELPERS & JOURNAL
+# 4. BULLETPROOF TELEGRAM HELPERS (HTML ESCAPING + AUTO FALLBACK)
 # =====================================================================
+def esc(val):
+    return html.escape(str(val), quote=False) if val is not None else ""
+
+def strip_html_tags(text):
+    return html.unescape(re.sub(r"<[^>]+>", "", str(text)))
+
 def send_chat_action(action="upload_photo", target_chat_id=CHAT_ID):
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
         return
@@ -427,9 +422,17 @@ def send_tg_message(text, target_chat_id=CHAT_ID):
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
-        TELEGRAM_SESSION.post(
+        r = TELEGRAM_SESSION.post(
             url,
             json={"chat_id": target_chat_id, "text": text, "parse_mode": "HTML"},
+            timeout=6
+        )
+        if r.status_code == 200 and r.json().get("ok"):
+            return
+        print(f"TG HTML Msg Rejected ({r.status_code}): {r.text[:150]} -> Sending Plain Text", flush=True)
+        TELEGRAM_SESSION.post(
+            url,
+            json={"chat_id": target_chat_id, "text": strip_html_tags(text)},
             timeout=6
         )
     except Exception as e:
@@ -441,7 +444,9 @@ def send_tg_photo(caption_html, img_buf, target_chat_id=CHAT_ID):
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     photo_bytes = img_buf.getvalue()
+    plain_cap   = strip_html_tags(caption_html)
     try:
+        # 1. Try Photo + HTML Caption (if fits Telegram's 1024-char limit)
         if len(caption_html) <= 1020:
             r = TELEGRAM_SESSION.post(
                 url,
@@ -451,6 +456,20 @@ def send_tg_photo(caption_html, img_buf, target_chat_id=CHAT_ID):
             )
             if r.status_code == 200 and r.json().get("ok"):
                 return
+            print(f"TG HTML Caption Rejected ({r.status_code}): {r.text[:150]}", flush=True)
+
+        # 2. Fallback: Photo + Plain-Text Caption (keeps text right below photo)
+        if len(plain_cap) <= 1020:
+            r2 = TELEGRAM_SESSION.post(
+                url,
+                data={"chat_id": target_chat_id, "caption": plain_cap},
+                files={"photo": ("master_signal.png", photo_bytes, "image/png")},
+                timeout=10
+            )
+            if r2.status_code == 200 and r2.json().get("ok"):
+                return
+
+        # 3. Long report (>1020 chars, e.g. /gold full analysis): Photo + Full Message right below
         TELEGRAM_SESSION.post(
             url,
             data={"chat_id": target_chat_id},
@@ -680,7 +699,7 @@ def detect_swings(df, left=2, right=2):
     return sw_h, sw_l
 
 # =====================================================================
-# 6. MASTER SMC ENGINE (UNCHANGED)
+# 6. MASTER SMC ENGINE (UNCHANGED STRATEGY · SAFE HTML TEXT)
 # =====================================================================
 def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     atr_15m = max(compute_atr(df_15m, 14), 1e-6)
@@ -751,10 +770,10 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
 
         if ltf_broke_up:
             ltf_bias  = "BULLISH"
-            ltf_event = f"🟢 5M Bullish BOS/MSS (> {fmt(last_sh, dec)})" if h1_bias == "BULLISH" else f"⚡ 5M Bullish CHoCH (> {fmt(last_sh, dec)})"
+            ltf_event = f"🟢 5M Bullish BOS/MSS (Above {fmt(last_sh, dec)})" if h1_bias == "BULLISH" else f"⚡ 5M Bullish CHoCH (Above {fmt(last_sh, dec)})"
         elif ltf_broke_down:
             ltf_bias  = "BEARISH"
-            ltf_event = f"🔴 5M Bearish BOS/MSS (< {fmt(last_sl, dec)})" if h1_bias == "BEARISH" else f"⚡ 5M Bearish CHoCH (< {fmt(last_sl, dec)})"
+            ltf_event = f"🔴 5M Bearish BOS/MSS (Below {fmt(last_sl, dec)})" if h1_bias == "BEARISH" else f"⚡ 5M Bearish CHoCH (Below {fmt(last_sl, dec)})"
         else:
             ltf_bias = "BULLISH" if c0_close > (last_sh + last_sl) / 2.0 else "BEARISH"
 
@@ -857,7 +876,7 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     }
 
 # =====================================================================
-# 7. MASTER ICT ENGINE (UNCHANGED)
+# 7. MASTER ICT ENGINE (UNCHANGED STRATEGY · SAFE HTML TEXT)
 # =====================================================================
 def fetch_live_smt_divergence(pair_key, df_5m):
     cached = smt_cache.get(pair_key)
@@ -961,7 +980,7 @@ def compute_master_ict(df_5m, df_15m, spot, dec=2, is_crypto=False, smt_data=Non
     if asia_l <= spot <= asia_h and today_hi <= asia_h * 1.001 and today_lo >= asia_l * 0.999:
         po3_phase = "📦 ACCUMULATION (Asian Range)"
     elif (today_lo < asia_l and spot > midnight_open) or (today_hi > asia_h and spot < midnight_open):
-        po3_phase = "🎭 JUDAS SWING -> DISTRIBUTION"
+        po3_phase = "🎭 JUDAS SWING ➔ DISTRIBUTION"
     elif (spot < midnight_open and today_lo < asia_l) or (spot > midnight_open and today_hi > asia_h):
         po3_phase = "🚀 EXPANSION / DISTRIBUTION"
     else:
@@ -1530,6 +1549,12 @@ def build_full_master_snapshot(pair_key):
     }
 
 def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
+    """
+    3-Mode Master Signal Engine (100% Intact):
+    1. SMC Only   -> Trade
+    2. ICT Only   -> Trade
+    3. SMC + ICT  -> Trade (A++ Confluence / Hybrid)
+    """
     info  = snap["info"]
     dec   = info["decimals"]
     df_5m = snap["df_5m"]
@@ -1788,7 +1813,7 @@ def generate_master_chart(snap, signal=None):
         return None
 
 # =====================================================================
-# 11. TELEGRAM MESSAGES, REPORTS & COMMANDS
+# 11. TELEGRAM MESSAGES, REPORTS & COMMANDS (100% ESCAPED HTML)
 # =====================================================================
 def _zone_txt(z, dec):
     return f"<code>{fmt(z['bot'], dec)}–{fmt(z['top'], dec)}</code>" if z else "None"
@@ -1801,27 +1826,27 @@ def format_signal_caption(snap, sig, exec_res):
     reg   = snap["regime"]
     extra = snap["extra"]
 
-    checklist = "\n".join([f"✅ {r}" for r in sig["reasons"]])
+    checklist = "\n".join([f"✅ {esc(r)}" for r in sig["reasons"]])
     drv_line = (
-        f"OI: {extra['oi_matrix']} ({extra['oi_change_pct']:+.2f}%) | CB Prem: ${extra['cb_premium_usd']:+.1f}"
+        f"OI: {extra['oi_matrix']} ({extra['oi_change_pct']:+.2f}%) | CB: ${extra['cb_premium_usd']:+.1f}"
         if info["is_crypto"] else
         f"Macro: {extra['label']} | EFP: ${extra['efp_basis']:+.2f}"
     )
 
     return (
-        f"🚨 <b>COMPETITION TRADE — {info['mt5_name']}</b> 🚨\n"
-        f"🤖 <b>Match-Trader:</b> <b>{exec_res['status']}</b>\n"
-        f"🏷️ <b>Engine:</b> <b>{sig['setup_title']}</b>\n\n"
-        f"📢 <b>Action:</b> <b>{sig['action']}</b> | 🕒 {ict['kz']['killzone']}\n"
+        f"🚨 <b>COMPETITION TRADE — {esc(info['mt5_name'])}</b> 🚨\n"
+        f"🤖 <b>Match-Trader:</b> <b>{esc(exec_res['status'])}</b>\n"
+        f"🏷️ <b>Engine:</b> <b>{esc(sig['setup_title'])}</b>\n\n"
+        f"📢 <b>Action:</b> <b>{esc(sig['action'])}</b> | 🕒 {esc(ict['kz']['killzone'])}\n"
         f"🎯 <b>ENTRY:</b> <b><code>{fmt(sig['entry'], dec)}</code></b> | 💼 <b>Lot:</b> <b><code>{sig['lot']:.2f}</code></b>\n"
         f"🎯 <b>Achievable TP (1:{sig['actual_rr']:.2f}):</b> <b><code>{fmt(sig['tp2'], dec)}</code></b> (<code>+${sig['reward_usd']:,.2f}</code>)\n"
-        f"📌 <b>Target Reason:</b> <i>{sig['tp_reason']}</i>\n"
+        f"📌 <b>Target Reason:</b> <i>{esc(sig['tp_reason'])}</i>\n"
         f"🛡️ <b>Auto BE Lock (60% TP):</b> <code>{fmt(sig['tp1'], dec)}</code>\n"
         f"🛑 <b>Matched Tight SL:</b> <code>{fmt(sig['sl'], dec)}</code> (Risk: <code>${sig['risk_usd']:,.2f}</code>)\n\n"
         f"🔍 <b>Confirmations:</b>\n"
         f"{checklist}\n\n"
-        f"📐 <b>Context:</b> 1H <b>{smc['h1_bias']}</b> ({smc['pd_zone']}) | H:<code>{reg['hurst']}</code> | {drv_line}\n"
-        f"⚖️ <b>Trade #{trades_today} Today (No Count Limit)</b> | Daily PnL: <code>${daily_pnl:+,.2f}</code> / -$5,000"
+        f"📐 <b>Context:</b> 1H <b>{esc(smc['h1_bias'])}</b> ({esc(smc['pd_zone'])}) | H:<code>{reg['hurst']}</code> | {esc(drv_line)}\n"
+        f"⚖️ <b>Trade #{trades_today} Today</b> | Daily PnL: <code>${daily_pnl:+,.2f}</code> / -$5,000"
     )
 
 def format_analysis_caption(snap, section="ALL"):
@@ -1835,14 +1860,14 @@ def format_analysis_caption(snap, section="ALL"):
     extra = snap["extra"]
 
     head = (
-        f"🧠 <b>{info['mt5_name']} • MASTER SMC + ICT + QUANT</b>\n"
-        f"📍 <b>Spot:</b> <code>{fmt(snap['spot'], dec)}</code> | 🕒 {ict['kz']['killzone']}\n\n"
+        f"🧠 <b>{esc(info['mt5_name'])} • MASTER SMC + ICT + QUANT</b>\n"
+        f"📍 <b>Spot:</b> <code>{fmt(snap['spot'], dec)}</code> | 🕒 {esc(ict['kz']['killzone'])}\n\n"
     )
 
     smc_block = (
         f"🏛️ <b>1. MASTER SMC:</b>\n"
-        f"• <b>1H Structure:</b> <b>{smc['h1_bias']}</b> | <b>Zone:</b> {smc['pd_zone']} (EQ: <code>{fmt(smc['eq_50'], dec)}</code>)\n"
-        f"• <b>5M Event:</b> {smc['ltf_event']} | <b>OTE:</b> {smc['ote_status']}\n"
+        f"• <b>1H Structure:</b> <b>{esc(smc['h1_bias'])}</b> | <b>Zone:</b> {esc(smc['pd_zone'])} (EQ: <code>{fmt(smc['eq_50'], dec)}</code>)\n"
+        f"• <b>5M Event:</b> {esc(smc['ltf_event'])} | <b>OTE:</b> {esc(smc['ote_status'])}\n"
         f"• <b>15M OB:</b> Bull {_zone_txt(smc['bull_ob'], dec)} | Bear {_zone_txt(smc['bear_ob'], dec)}\n"
         f"• <b>Breaker:</b> Bull {_zone_txt(smc['bull_bb'], dec)} | Bear {_zone_txt(smc['bear_bb'], dec)}\n"
         f"• <b>EQH / EQL:</b> <code>{fmt(smc['eqh'], dec)}</code> / <code>{fmt(smc['eql'], dec)}</code>\n\n"
@@ -1850,12 +1875,12 @@ def format_analysis_caption(snap, section="ALL"):
 
     ict_block = (
         f"🕰️ <b>2. MASTER ICT:</b>\n"
-        f"• <b>Silver Bullet:</b> {ict['kz']['silver_bullet']} | <b>Macro:</b> {ict['kz']['macro']}\n"
-        f"• <b>PO3 (AMD):</b> {ict['po3_phase']} | <b>Midnight Open:</b> <code>{fmt(ict['midnight_open'], dec)}</code>\n"
+        f"• <b>Silver Bullet:</b> {esc(ict['kz']['silver_bullet'])} | <b>Macro:</b> {esc(ict['kz']['macro'])}\n"
+        f"• <b>PO3 (AMD):</b> {esc(ict['po3_phase'])} | <b>Midnight Open:</b> <code>{fmt(ict['midnight_open'], dec)}</code>\n"
         f"• <b>5M FVG:</b> Bull {_zone_txt(ict['bull_fvg'], dec)} | Bear {_zone_txt(ict['bear_fvg'], dec)}\n"
         f"• <b>5M IFVG:</b> Bull {_zone_txt(ict['bull_ifvg'], dec)} | Bear {_zone_txt(ict['bear_ifvg'], dec)}\n"
-        f"• <b>DOL:</b> BSL {ict['nearest_bsl'][0]} (<code>{fmt(ict['nearest_bsl'][1], dec)}</code>) | SSL {ict['nearest_ssl'][0]} (<code>{fmt(ict['nearest_ssl'][1], dec)}</code>)\n"
-        f"• <b>Sweep:</b> {ict['sweep_event']} | <b>SMT:</b> {ict['smt']['status']}\n\n"
+        f"• <b>DOL:</b> BSL {esc(ict['nearest_bsl'][0])} (<code>{fmt(ict['nearest_bsl'][1], dec)}</code>) | SSL {esc(ict['nearest_ssl'][0])} (<code>{fmt(ict['nearest_ssl'][1], dec)}</code>)\n"
+        f"• <b>Sweep:</b> {esc(ict['sweep_event'])} | <b>SMT:</b> {esc(ict['smt']['status'])}\n\n"
     )
 
     drv = (
@@ -1863,15 +1888,15 @@ def format_analysis_caption(snap, section="ALL"):
         if info["is_crypto"] else
         f"{extra['label']} (10Y {extra['tnx_chg']:+.2f}% · DXY {extra['dxy_chg']:+.2f}%) | EFP: ${extra['efp_basis']:+.2f}"
     )
-    opt_s = f"Call <code>{fmt(opt['call_wall'], dec)}</code> / Put <code>{fmt(opt['put_wall'], dec)}</code> ({opt['gamma_regime']})" if opt["ok"] else "Standby"
+    opt_s = f"Call <code>{fmt(opt['call_wall'], dec)}</code> / Put <code>{fmt(opt['put_wall'], dec)}</code> ({esc(opt['gamma_regime'])})" if opt["ok"] else "Standby"
     mt_st = "ON" if (AUTO_TRADE_ENABLED and _is_mt_token_ready()) else "SIGNAL-ONLY (Set Token)"
 
     quant_block = (
         f"📐 <b>3. QUANT ENGINE:</b>\n"
-        f"• <b>Regime:</b> {reg['regime']} (H:<code>{reg['hurst']}</code> | VR:<code>{reg['vr']}</code>)\n"
-        f"• <b>AMT:</b> {amt['state_label']} | VWAP: <code>{fmt(amt['vwap'], dec)}</code>\n"
-        f"• <b>Drivers:</b> {drv}\n"
-        f"• <b>Options ({opt['source']}):</b> {opt_s}\n\n"
+        f"• <b>Regime:</b> {esc(reg['regime'])} (H:<code>{reg['hurst']}</code> | VR:<code>{reg['vr']}</code>)\n"
+        f"• <b>AMT:</b> {esc(amt['state_label'])} | VWAP: <code>{fmt(amt['vwap'], dec)}</code>\n"
+        f"• <b>Drivers:</b> {esc(drv)}\n"
+        f"• <b>Options ({esc(opt['source'])}):</b> {opt_s}\n\n"
         f"🤖 <b>Match-Trader Auto:</b> {mt_st} | $2,000 Risk · Unlimited Setups (London + NY Only)"
     )
 
@@ -1885,7 +1910,7 @@ def send_analysis_report(pair_key, section="ALL"):
     send_chat_action("upload_photo")
     snap = build_full_master_snapshot(pair_key)
     if snap is None:
-        send_tg_message(f"⚠️ {pair_key} data load nahi hua, 10 sec baad try karein.")
+        send_tg_message(f"⚠️ {esc(pair_key)} data load nahi hua, 10 sec baad try karein.")
         return
     buf = generate_master_chart(snap)
     send_tg_photo(format_analysis_caption(snap, section=section), buf)
@@ -1924,7 +1949,7 @@ def send_status():
     acct       = mt_check_account()
     msg = (
         f"⚡ <b>COMPETITION AUTO-BOT STATUS (MATCH-TRADER v1)</b>\n\n"
-        f"🤖 <b>Match-Trader API:</b> <b>{acct['status']}</b>\n"
+        f"🤖 <b>Match-Trader API:</b> <b>{esc(acct['status'])}</b>\n"
         f"🚦 <b>Drawdown Guard:</b> <b>{guard}</b>\n"
         f"💰 <b>Tracker Balance:</b> <code>${bal:,.2f}</code>\n"
         f"📉 <b>Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> (Max Loss: -$5,000)\n"
@@ -2018,8 +2043,8 @@ def manage_open_trades(pair_key, df_5m, spot, dec):
                     dec
                 )
                 send_tg_message(
-                    f"🛡️ <b>60% TARGET REACHED — {tr['mt5_name']} ({tr['setup_source']})</b>\n"
-                    f"🤖 {be_res['status']}\n"
+                    f"🛡️ <b>60% TARGET REACHED — {esc(tr['mt5_name'])} ({esc(tr['setup_source'])})</b>\n"
+                    f"🤖 {esc(be_res['status'])}\n"
                     f"📍 Entry BE Level: <code>{fmt(tr['entry'], dec)}</code> (Risk-Free)"
                 )
 
@@ -2036,19 +2061,19 @@ def manage_open_trades(pair_key, df_5m, spot, dec):
             pair_cooldown_until[pair_key] = utc_now() + timedelta(minutes=10)
             log_trade_csv(tr, "WIN", pnl, +rr)
             send_tg_message(
-                f"🎯 <b>ACHIEVABLE TARGET HIT (+${pnl:,.2f} / +{rr:.2f}R) — {tr['mt5_name']} ({tr['setup_source']})</b>\n"
-                f"📌 {tr['tp_reason']} | Daily PnL: <code>${daily_pnl:+,.2f}</code>"
+                f"🎯 <b>ACHIEVABLE TARGET HIT (+${pnl:,.2f} / +{rr:.2f}R) — {esc(tr['mt5_name'])} ({esc(tr['setup_source'])})</b>\n"
+                f"📌 {esc(tr['tp_reason'])} | Daily PnL: <code>${daily_pnl:+,.2f}</code>"
             )
 
         elif hit_sl:
             open_trades.remove(tr)
             if tr["be_locked"]:
                 pnl, res_lbl, r_val = 0.0, "BE", 0.0
-                msg = f"🛡️ <b>BREAKEVEN EXIT ($0 / 0R) — {tr['mt5_name']} ({tr['setup_source']})</b>\nCapital protected."
+                msg = f"🛡️ <b>BREAKEVEN EXIT ($0 / 0R) — {esc(tr['mt5_name'])} ({esc(tr['setup_source'])})</b>\nCapital protected."
             else:
                 pnl, res_lbl, r_val = -tr["risk_usd"], "LOSS", -1.0
                 losses_today += 1
-                msg = f"🛑 <b>TIGHT SL HIT (-${abs(pnl):,.2f} / -1R) — {tr['mt5_name']} ({tr['setup_source']})</b>\nDaily PnL: <code>${daily_pnl - abs(pnl):+,.2f}</code> / -$5,000"
+                msg = f"🛑 <b>TIGHT SL HIT (-${abs(pnl):,.2f} / -1R) — {esc(tr['mt5_name'])} ({esc(tr['setup_source'])})</b>\nDaily PnL: <code>${daily_pnl - abs(pnl):+,.2f}</code> / -$5,000"
             daily_pnl += pnl
             total_pnl += pnl
             closed_trades.append({**tr, "pnl": pnl, "result": res_lbl})
@@ -2075,12 +2100,10 @@ def scan_markets():
 
         manage_open_trades(pair_key, snap["df_5m"], snap["spot"], info["decimals"])
 
-        # Hard Competition Drawdown Guard ONLY (Unlimited Setups)
         avail_risk = get_available_trade_risk()
         if avail_risk <= 0:
             continue
 
-        # Same pair par double simultaneous trade ya cooldown skip
         if any(t["pair_key"] == pair_key for t in open_trades):
             continue
         if utc_now() < pair_cooldown_until[pair_key]:
@@ -2123,7 +2146,7 @@ if __name__ == "__main__":
 
     send_tg_message(
         "⚡ <b>COMPETITION AUTO-BOT ACTIVE (MATCH-TRADER v1 + TELEGRAM)</b>\n"
-        f"• <b>Match-Trader Status:</b> {acct_check['status']}\n"
+        f"• <b>Match-Trader Status:</b> {esc(acct_check['status'])}\n"
         "• <b>Markets:</b> XAUUSD & BTCUSD (London + NY Only · Asia OFF)\n"
         "• <b>Trade Limit:</b> Unlimited Setups (SMC | ICT | SMC+ICT)\n"
         "• <b>Risk Guard:</b> $2,000/Trade · Daily Max Loss -$5,000 · Overall -$10,000\n"
