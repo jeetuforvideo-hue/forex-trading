@@ -2,7 +2,6 @@ import os
 import io
 import sys
 import time
-import threading
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -32,7 +31,6 @@ import yfinance as yf
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
 
 HTTP_SESSION = requests.Session()
 HTTP_SESSION.headers.update({
@@ -50,18 +48,14 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=8)
 
 # =====================================================================
-# 1. CONFIGURATION (BTC & GOLD ONLY · $100 RISK · MAX 1 TRADE/DAY)
+# 1. CONFIGURATION (ANALYSIS-ONLY · BTC & GOLD)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
 TWELVEDATA_API_KEY = os.getenv("TWELVEDATA_API_KEY") or ""  # Optional free key
 
-STARTING_CAPITAL_USD = 5000.0
-RISK_PER_TRADE_USD   = 100.0
-DAILY_STOP_LOSS_USD  = 100.0
-MAX_DAILY_TRADES     = 1
-PRIMARY_RR_TARGET    = 2.0
-BREAKEVEN_LOCK_R     = 1.0
+# True rakhenge toh jab market CHOP se TRENDING/MEAN-REVERTING shift hoga, auto analysis aayega
+AUTO_REGIME_ALERT  = True
 
 ASSETS = {
     "XAU/USD": {
@@ -72,11 +66,6 @@ ASSETS = {
         "tv_screener": "cfd",
         "yf_symbol": "GC=F",
         "decimals": 2,
-        "spread_cost": 0.35,
-        "min_sl_dist": 3.00,
-        "max_sl_dist": 16.00,
-        "min_lot": 0.01,
-        "max_lot": 0.50,
         "is_crypto": False
     },
     "BTC/USD": {
@@ -89,33 +78,20 @@ ASSETS = {
         "binance_symbol": "BTCUSDT",
         "yf_symbol": "BTC-USD",
         "decimals": 2,
-        "spread_cost": 28.00,
-        "min_sl_dist": 180.00,
-        "max_sl_dist": 1600.00,
-        "min_lot": 0.01,
-        "max_lot": 0.50,
         "is_crypto": True
     }
 }
 
-# Caches & Runtime State
-ohlc_cache         = {}
-options_cache      = {}
-macro_cache        = {"ts": 0.0, "data": None}
-btc_micro_cache    = {"ts": 0.0, "data": None}
-last_update_id     = 0
-last_signal_candle = {k: None for k in ASSETS}
-
-trades_today       = 0
-losses_today       = 0
-daily_pnl          = 0.0
-total_pnl          = 0.0
-open_trades        = []
-closed_trades      = []
-current_day_ist    = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date()
+# Caches & Runtime State (No Trade State)
+ohlc_cache       = {}
+options_cache    = {}
+macro_cache      = {"ts": 0.0, "data": None}
+btc_micro_cache  = {"ts": 0.0, "data": None}
+last_regime_seen = {k: None for k in ASSETS}
+last_update_id   = 0
 
 # =====================================================================
-# 2. TIMEZONE & INSTITUTIONAL ALGO WINDOWS
+# 2. TIMEZONE & INSTITUTIONAL WINDOWS
 # =====================================================================
 def utc_now():
     return datetime.now(timezone.utc)
@@ -150,7 +126,6 @@ def get_institutional_window(is_crypto=False):
     if not is_crypto:
         if not is_gold_market_open():
             return False, "Weekend Closed"
-        # LBMA AM Fix (10:30 London), COMEX Open (08:20 NY), LBMA PM Fix (15:00 London)
         if 10.25 <= lon_hr <= 11.25:
             return True, "🔥 LBMA AM Fix Window"
         if 8.0 <= ny_hr <= 9.5:
@@ -158,23 +133,35 @@ def get_institutional_window(is_crypto=False):
         if 14.75 <= lon_hr <= 15.75:
             return True, "🔥 LBMA PM Fix / NY Overlap"
         if (7.5 <= lon_hr <= 11.5) or (8.0 <= ny_hr <= 12.0):
-            return True, "🟢 Active London/NY Institutional Session"
-        return False, "⏸️ Off-Window (Waiting LBMA/COMEX/NY)"
+            return True, "🟢 Active London/NY Session"
+        return False, "⏸️ Off-Window (Low Institutional Flow)"
     else:
         if 9.25 <= ny_hr <= 11.5:
-            return True, "🔥 US Spot ETF / NY Equity Open Window"
+            return True, "🔥 US Spot ETF / NY Equity Open"
         if 7.5 <= lon_hr <= 11.5:
             return True, "🟢 London Institutional Flow"
         if 13.0 <= ny_hr <= 16.0:
-            return True, "🟢 NY Afternoon Institutional Flow"
-        return True, "🟡 24/7 Crypto (Lower Institutional Flow)"
+            return True, "🟢 NY Afternoon Flow"
+        return True, "🟡 24/7 Crypto (Off-Peak Flow)"
 
 # =====================================================================
 # 3. TELEGRAM HELPERS
 # =====================================================================
+def send_chat_action(action="upload_photo", target_chat_id=CHAT_ID):
+    if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
+        return
+    try:
+        TELEGRAM_SESSION.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendChatAction",
+            json={"chat_id": target_chat_id, "action": action},
+            timeout=2.0
+        )
+    except Exception:
+        pass
+
 def send_tg_message(text, target_chat_id=CHAT_ID):
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
-        print(f"\n[TG MSG]\n{text}\n", flush=True)
+        print(f"\n[TG ANALYSIS]\n{text}\n", flush=True)
         return
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
@@ -197,7 +184,7 @@ def send_tg_photo(caption_html, img_buf, target_chat_id=CHAT_ID):
             r = TELEGRAM_SESSION.post(
                 url,
                 data={"chat_id": target_chat_id, "caption": caption_html, "parse_mode": "HTML"},
-                files={"photo": ("quant_chart.png", photo_bytes, "image/png")},
+                files={"photo": ("quant_analysis.png", photo_bytes, "image/png")},
                 timeout=10
             )
             if r.status_code == 200 and r.json().get("ok"):
@@ -205,7 +192,7 @@ def send_tg_photo(caption_html, img_buf, target_chat_id=CHAT_ID):
         TELEGRAM_SESSION.post(
             url,
             data={"chat_id": target_chat_id},
-            files={"photo": ("quant_chart.png", photo_bytes, "image/png")},
+            files={"photo": ("quant_analysis.png", photo_bytes, "image/png")},
             timeout=10
         )
         send_tg_message(caption_html, target_chat_id)
@@ -290,7 +277,6 @@ def fetch_twelvedata_5m(symbol="XAU/USD", limit=288):
     return None
 
 def fetch_btc_5m_ohlc(limit=288):
-    # Primary: Coinbase USD Spot (US institutional standard)
     try:
         r = HTTP_SESSION.get(
             "https://api.exchange.coinbase.com/products/BTC-USD/candles",
@@ -305,7 +291,6 @@ def fetch_btc_5m_ohlc(limit=288):
     except Exception:
         pass
 
-    # Fallback: Binance Vision
     for base in ["https://data-api.binance.vision/api/v3/klines", "https://api.binance.com/api/v3/klines"]:
         try:
             r = HTTP_SESSION.get(base, params={"symbol": "BTCUSDT", "interval": "5m", "limit": limit}, timeout=3.5).json()
@@ -348,11 +333,11 @@ def get_synced_ohlc(pair_key):
         return None, None, None
 
     tv_data = tv_future.result()
-    raw_futures_close = float(df_5m["Close"].iloc[-1])
+    raw_close = float(df_5m["Close"].iloc[-1])
 
     if tv_data and tv_data["spot"] > 0:
         spot = tv_data["spot"]
-        basis = spot - raw_futures_close
+        basis = spot - raw_close
         if abs(basis) < spot * 0.05 and abs(basis) > 0:
             for c in ["Open", "High", "Low", "Close"]:
                 df_5m[c] = df_5m[c] + basis
@@ -371,9 +356,8 @@ def get_synced_ohlc(pair_key):
             )
             df_5m = pd.concat([df_5m, row]).sort_index()
     else:
-        spot = raw_futures_close
+        spot = raw_close
 
-    # 1H resampled for trend context
     df_1h = df_5m.resample("1h").agg({
         "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
     }).dropna()
@@ -384,12 +368,6 @@ def get_synced_ohlc(pair_key):
 # 5. ENGINE 1: STATISTICAL REGIME DETECTION (HURST + VARIANCE RATIO)
 # =====================================================================
 def compute_regime_metrics(df_5m):
-    """
-    Hurst Exponent (H) + Variance Ratio (VR):
-    - H > 0.54 & VR > 1.08 -> TRENDING (Breakout / Acceptance mode)
-    - H < 0.46 & VR < 0.92 -> MEAN-REVERTING (Fade extremes back to VWAP/POC)
-    - Otherwise            -> CHOP / RANDOM (Skip trades)
-    """
     closes = df_5m["Close"].tail(96).values.astype(float)
     if len(closes) < 40:
         return {"hurst": 0.50, "vr": 1.00, "regime": "NEUTRAL / CHOP", "mode": "CHOP"}
@@ -405,11 +383,11 @@ def compute_regime_metrics(df_5m):
     vr = round(float(np.var(r4) / max(4.0 * np.var(r1), 1e-12)), 2)
 
     if hurst >= 0.54 and vr >= 1.08:
-        regime, mode = "🔥 TRENDING (Momentum Mode)", "TRENDING"
+        regime, mode = "🔥 TRENDING (Momentum Favored)", "TRENDING"
     elif hurst <= 0.46 and vr <= 0.92:
-        regime, mode = "🧲 MEAN-REVERTING (Fade Mode)", "MEAN_REVERTING"
+        regime, mode = "🧲 MEAN-REVERTING (Range / Fade Favored)", "MEAN_REVERTING"
     else:
-        regime, mode = "⚪ NEUTRAL / CHOP (Stand Aside)", "CHOP"
+        regime, mode = "⚪ NEUTRAL / CHOP (No Clear Edge)", "CHOP"
 
     return {"hurst": hurst, "vr": vr, "regime": regime, "mode": mode}
 
@@ -417,14 +395,9 @@ def compute_regime_metrics(df_5m):
 # 6. ENGINE 2: AUCTION MARKET THEORY (SESSION VWAP + VALUE AREA)
 # =====================================================================
 def compute_amt_value_area(df_5m, decimals=2):
-    """
-    Calculates Session VWAP, Value Area High (VAH), Point of Control (POC),
-    Value Area Low (VAL), and Acceptance vs Failed Auction Rejection.
-    """
-    session_df = df_5m.tail(144).copy()  # Last 12 hours rolling auction
+    session_df = df_5m.tail(144).copy()
     tp = (session_df["High"] + session_df["Low"] + session_df["Close"]) / 3.0
 
-    # Use real Volume if positive; otherwise use price-range activity proxy (TPO/Range)
     if session_df["Volume"].sum() > 0:
         weights = session_df["Volume"].replace(0, session_df["Volume"].mean() * 0.1).values.astype(float)
     else:
@@ -435,7 +408,7 @@ def compute_amt_value_area(df_5m, decimals=2):
     lo_p = float(session_df["Low"].min())
     hi_p = float(session_df["High"].max())
     if hi_p <= lo_p:
-        return {"vwap": vwap, "vah": vwap, "poc": vwap, "val": vwap, "state": "BALANCED", "state_label": "Inside Value"}
+        return {"vwap": vwap, "vah": vwap, "poc": vwap, "val": vwap, "state": "INSIDE_VA", "state_label": "Inside Value"}
 
     n_bins = 32
     edges = np.linspace(lo_p, hi_p, n_bins + 1)
@@ -445,7 +418,6 @@ def compute_amt_value_area(df_5m, decimals=2):
     poc_idx = int(np.argmax(hist))
     poc = round(float(centers[poc_idx]), decimals)
 
-    # Expand from POC until 70% of total volume/activity is captured
     total_w = float(np.sum(hist))
     target_w = total_w * 0.70
     acc_w = float(hist[poc_idx])
@@ -466,7 +438,6 @@ def compute_amt_value_area(df_5m, decimals=2):
     vah = round(float(centers[right_i]), decimals)
     val = round(float(centers[left_i]), decimals)
 
-    # Acceptance (3 consecutive closed bars outside VA) vs Failed Auction (sweep + close back inside)
     last3 = df_5m.iloc[-4:-1]
     c_prev = df_5m.iloc[-2]
     c_close = float(c_prev["Close"])
@@ -498,16 +469,13 @@ def fetch_btc_microstructure(df_5m_btc):
         return btc_micro_cache["data"]
 
     cb_spot, perp_px, funding_pct, oi_change_pct = None, None, 0.0, 0.0
-    oi_usd = 0.0
 
-    # 1. Coinbase USD Spot Ticker
     try:
         r = HTTP_SESSION.get("https://api.exchange.coinbase.com/products/BTC-USD/ticker", timeout=3.0).json()
         cb_spot = float(r.get("price", 0))
     except Exception:
         pass
 
-    # 2. Perp Price + Funding + Open Interest (OKX global public API -> Binance Futures fallback)
     try:
         tk = HTTP_SESSION.get("https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP", timeout=3.0).json()
         if tk.get("data"):
@@ -523,14 +491,12 @@ def fetch_btc_microstructure(df_5m_btc):
         ).json()
         if oi_hist.get("data") and len(oi_hist["data"]) >= 6:
             oi_now  = float(oi_hist["data"][0][1])
-            oi_prev = float(oi_hist["data"][5][1])  # 25 mins ago
-            oi_usd = oi_now
+            oi_prev = float(oi_hist["data"][5][1])
             if oi_prev > 0:
                 oi_change_pct = round(((oi_now - oi_prev) / oi_prev) * 100.0, 2)
     except Exception:
         pass
 
-    # Binance Futures fallback if OKX missed
     if perp_px is None:
         try:
             pr = HTTP_SESSION.get("https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT", timeout=3.0).json()
@@ -542,21 +508,18 @@ def fetch_btc_microstructure(df_5m_btc):
     cb_premium_usd = round(cb_spot - perp_px, 2) if (cb_spot and perp_px) else 0.0
     price_chg_25m = float(df_5m_btc["Close"].iloc[-1] - df_5m_btc["Close"].iloc[-6]) if len(df_5m_btc) >= 6 else 0.0
 
-    # Price + OI Matrix
     if price_chg_25m > 0 and oi_change_pct >= 0.15:
-        oi_matrix, oi_bias = "🟢 Fresh Long Build-Up (Strong)", +1
+        oi_matrix, oi_bias = "🟢 Fresh Long Build-Up", +1
     elif price_chg_25m > 0 and oi_change_pct <= -0.15:
         oi_matrix, oi_bias = "🟡 Short Covering Rally (Weak)", 0
     elif price_chg_25m < 0 and oi_change_pct >= 0.15:
-        oi_matrix, oi_bias = "🔴 Fresh Short Build-Up (Strong)", -1
+        oi_matrix, oi_bias = "🔴 Fresh Short Build-Up", -1
     elif price_chg_25m < 0 and oi_change_pct <= -0.15:
         oi_matrix, oi_bias = "🟡 Long Liquidation Flush", 0
     else:
         oi_matrix, oi_bias = "⚪ Neutral OI Flow", 0
 
-    # Coinbase Spot Institutional Premium bias
     cb_bias = +1 if cb_premium_usd >= 15.0 else (-1 if cb_premium_usd <= -15.0 else 0)
-    # Contrarian Crowded Funding check
     fund_note = "🔴 Crowded Longs" if funding_pct >= 0.025 else ("🟢 Crowded Shorts (Squeeze Risk)" if funding_pct <= -0.005 else "⚪ Healthy Funding")
 
     data = {
@@ -615,11 +578,10 @@ def fetch_btc_deribit_options(live_spot):
         put_wall  = max(put_oi_by_strike, key=put_oi_by_strike.get) if put_oi_by_strike else round(live_spot * 0.97, 0)
         pcr = round(tot_put / max(tot_call, 1.0), 2)
 
-        # Gamma Regime Proxy: Near major Call Wall -> Positive Gamma Pinning; Below Put Wall -> Negative Gamma Expansion
         dist_call = (call_wall - live_spot) / max(live_spot, 1.0)
         dist_put  = (live_spot - put_wall) / max(live_spot, 1.0)
         if dist_call < 0.012 or dist_put < 0.012:
-            gamma_regime = "🧲 Near Options Wall (Pinning/Volatility Zone)"
+            gamma_regime = "🧲 Near Options Wall (Pinning / Volatility)"
         elif pcr < 0.70:
             gamma_regime = "🟢 Positive Gamma Lean (Call Heavy)"
         else:
@@ -699,17 +661,16 @@ def fetch_gold_macro_lead_lag(live_gold_spot):
             pass
         return None, 0.0
 
-    f_tnx = EXECUTOR.submit(_pct_move, "^TNX")      # US 10Y Treasury Yield
-    f_dxy = EXECUTOR.submit(_pct_move, "DX-Y.NYB")  # US Dollar Index
-    f_jpy = EXECUTOR.submit(_pct_move, "USDJPY=X")  # USD/JPY
-    f_gcf = EXECUTOR.submit(_pct_move, "GC=F")      # COMEX Futures for EFP Basis
+    f_tnx = EXECUTOR.submit(_pct_move, "^TNX")
+    f_dxy = EXECUTOR.submit(_pct_move, "DX-Y.NYB")
+    f_jpy = EXECUTOR.submit(_pct_move, "USDJPY=X")
+    f_gcf = EXECUTOR.submit(_pct_move, "GC=F")
 
-    tnx_px, tnx_chg = f_tnx.result()
-    dxy_px, dxy_chg = f_dxy.result()
-    jpy_px, jpy_chg = f_jpy.result()
-    gcf_px, _       = f_gcf.result()
+    _, tnx_chg = f_tnx.result()
+    _, dxy_chg = f_dxy.result()
+    _, jpy_chg = f_jpy.result()
+    gcf_px, _  = f_gcf.result()
 
-    # Inverse correlation with Gold: Yields/DXY/USDJPY DOWN -> Bullish Lead for Gold (+1 each)
     score = 0
     if tnx_chg <= -0.15:
         score += 1
@@ -729,9 +690,9 @@ def fetch_gold_macro_lead_lag(live_gold_spot):
     efp_basis = round(gcf_px - live_gold_spot, 2) if (gcf_px and live_gold_spot) else 0.0
 
     if score >= 2:
-        label = f"🟢 Strong Bullish Macro Tailwind ({score:+d}/3)"
+        label = f"🟢 Strong Bullish Tailwind ({score:+d}/3)"
     elif score <= -2:
-        label = f"🔴 Strong Bearish Macro Headwind ({score:+d}/3)"
+        label = f"🔴 Strong Bearish Headwind ({score:+d}/3)"
     else:
         label = f"⚪ Mixed Macro Drivers ({score:+d}/3)"
 
@@ -748,23 +709,35 @@ def fetch_gold_macro_lead_lag(live_gold_spot):
     return data
 
 # =====================================================================
-# 10. POSITION SIZING ($100 MAX RISK) & QUANT SIGNAL ENGINE
+# 10. SNAPSHOT & PURE ANALYSIS VERDICT ENGINE (NO TRADE CALLS)
 # =====================================================================
-def calc_lot_size(pair_key, sl_dist):
-    info = ASSETS[pair_key]
-    if sl_dist < info["min_sl_dist"] or sl_dist > info["max_sl_dist"]:
-        return None, 0.0
-    eff_sl = sl_dist + info["spread_cost"]
-    loss_per_lot = eff_sl * (100.0 if not info["is_crypto"] else 1.0)
-    raw_lot = RISK_PER_TRADE_USD / max(loss_per_lot, 1e-9)
-    lot = max(info["min_lot"], min(round(raw_lot, 2), info["max_lot"]))
-    actual_risk = round(lot * loss_per_lot, 2)
-    if actual_risk > RISK_PER_TRADE_USD + 2.0:
-        lot = round(lot - 0.01, 2)
-        if lot < info["min_lot"]:
-            return None, actual_risk
-        actual_risk = round(lot * loss_per_lot, 2)
-    return lot, actual_risk
+def build_analysis_verdict(snap):
+    mode  = snap["regime"]["mode"]
+    amt   = snap["amt"]
+    spot  = snap["spot"]
+    score = snap["extra"]["score"]
+    dec   = snap["info"]["decimals"]
+
+    vwap_side = "Above VWAP (Buyers Control)" if spot >= amt["vwap"] else "Below VWAP (Sellers Control)"
+
+    if mode == "CHOP":
+        headline = "⚪ Choppy / Random Market — Breakout Traps High"
+        detail   = f"Price {vwap_side}. Value Area ({fmt(amt['val'], dec)} – {fmt(amt['vah'], dec)}) ke beech direction clear nahi hai."
+    elif mode == "TRENDING":
+        if amt["state"] == "ACCEPT_ABOVE" and score >= 1 and spot > amt["vwap"]:
+            headline = "🟢 Bullish Institutional Alignment (Momentum)"
+            detail   = f"VAH ({fmt(amt['vah'], dec)}) ke upar acceptance + Macro/Flow buyers ke favour mein hai."
+        elif amt["state"] == "ACCEPT_BELOW" and score <= -1 and spot < amt["vwap"]:
+            headline = "🔴 Bearish Institutional Alignment (Momentum)"
+            detail   = f"VAL ({fmt(amt['val'], dec)}) ke neeche acceptance + Macro/Flow sellers ke favour mein hai."
+        else:
+            headline = "🟡 Trending Volatility — Value Area Confirmation Pending"
+            detail   = f"Price {vwap_side}. Clean acceptance ya drivers alignment ka intezaar hai."
+    else:
+        headline = "🧲 Mean-Reverting / Range Environment"
+        detail   = f"Breakouts fail hone ka chance zyada; price POC ({fmt(amt['poc'], dec)}) aur VWAP ({fmt(amt['vwap'], dec)}) ki taraf khinch sakta hai."
+
+    return headline, detail
 
 def build_full_quant_snapshot(pair_key):
     info = ASSETS[pair_key]
@@ -779,160 +752,65 @@ def build_full_quant_snapshot(pair_key):
     if info["is_crypto"]:
         f_opt   = EXECUTOR.submit(fetch_btc_deribit_options, spot)
         f_extra = EXECUTOR.submit(fetch_btc_microstructure, df_5m)
-        options = f_opt.result()
-        extra   = f_extra.result()
     else:
         f_opt   = EXECUTOR.submit(fetch_gold_gld_options, spot)
         f_extra = EXECUTOR.submit(fetch_gold_macro_lead_lag, spot)
-        options = f_opt.result()
-        extra   = f_extra.result()
 
-    # ATR 5M for clean SL framing
-    hl = df_5m["High"] - df_5m["Low"]
-    atr_5m = float(hl.rolling(14).mean().iloc[-2])
-
-    return {
+    snap = {
         "pair_key": pair_key,
         "info": info,
         "df_5m": df_5m,
         "df_1h": df_1h,
         "spot": spot,
-        "atr_5m": max(atr_5m, info["min_sl_dist"] * 0.4),
         "regime": regime,
         "amt": amt,
-        "options": options,
-        "extra": extra,
+        "options": f_opt.result(),
+        "extra": f_extra.result(),
         "window_ok": win_ok,
         "window_label": win_label
     }
-
-def evaluate_quant_signal(snap):
-    """
-    Pure Institutional Signal Engine (No retail SMC):
-    Mode A (TRENDING): 3-bar Acceptance outside Value Area + Aligned Macro/Microstructure + Clear of Options Wall
-    Mode B (MEAN_REVERTING): Failed Auction Rejection at VAH/VAL back inside Value Area + Contrarian Flow
-    """
-    if not snap["window_ok"]:
-        return None
-    mode = snap["regime"]["mode"]
-    if mode == "CHOP":
-        return None
-
-    info    = snap["info"]
-    dec     = info["decimals"]
-    spot    = snap["spot"]
-    amt     = snap["amt"]
-    opt     = snap["options"]
-    extra   = snap["extra"]
-    df_5m   = snap["df_5m"]
-    atr     = snap["atr_5m"]
-    is_btc  = info["is_crypto"]
-
-    c_prev = df_5m.iloc[-2]
-    body_r = abs(float(c_prev["Close"]) - float(c_prev["Open"])) / max(float(c_prev["High"]) - float(c_prev["Low"]), 1e-9)
-    if body_r < 0.45:
-        return None  # Displacement filter (avoid absorption candles)
-
-    driver_score = extra["score"]
-    direction, setup_type, sl_price = None, None, None
-
-    # --- MODE A: TRENDING (Momentum Acceptance) ---
-    if mode == "TRENDING":
-        min_driver = 1 if is_btc else 2
-        if amt["state"] == "ACCEPT_ABOVE" and spot > amt["vwap"] and driver_score >= min_driver and float(c_prev["Close"]) > float(c_prev["Open"]):
-            # Do not buy directly into a major Options Call Wall
-            if opt["ok"] and opt["call_wall"] and (opt["call_wall"] - spot) < (atr * 1.5):
-                return None
-            direction  = "BUY"
-            setup_type = "Momentum Value Area Acceptance (Trending Regime)"
-            sl_price   = round(min(amt["vah"], float(df_5m.iloc[-5:-1]["Low"].min())) - atr * 0.35, dec)
-
-        elif amt["state"] == "ACCEPT_BELOW" and spot < amt["vwap"] and driver_score <= -min_driver and float(c_prev["Close"]) < float(c_prev["Open"]):
-            if opt["ok"] and opt["put_wall"] and (spot - opt["put_wall"]) < (atr * 1.5):
-                return None
-            direction  = "SELL"
-            setup_type = "Momentum Value Area Breakdown (Trending Regime)"
-            sl_price   = round(max(amt["val"], float(df_5m.iloc[-5:-1]["High"].max())) + atr * 0.35, dec)
-
-    # --- MODE B: MEAN-REVERTING (Failed Auction Fade) ---
-    elif mode == "MEAN_REVERTING":
-        if amt["state"] == "REJECT_VAL" and driver_score >= 0 and float(c_prev["Close"]) > float(c_prev["Open"]):
-            direction  = "BUY"
-            setup_type = "Failed Auction Reversal at VAL (Mean-Reverting Regime)"
-            sl_price   = round(float(df_5m.iloc[-4:-1]["Low"].min()) - atr * 0.30, dec)
-
-        elif amt["state"] == "REJECT_VAH" and driver_score <= 0 and float(c_prev["Close"]) < float(c_prev["Open"]):
-            direction  = "SELL"
-            setup_type = "Failed Auction Reversal at VAH (Mean-Reverting Regime)"
-            sl_price   = round(float(df_5m.iloc[-4:-1]["High"].max()) + atr * 0.30, dec)
-
-    if not direction:
-        return None
-
-    sl_dist = round(abs(spot - sl_price), dec)
-    if sl_dist < info["min_sl_dist"]:
-        sl_dist = info["min_sl_dist"]
-        sl_price = round(spot - sl_dist, dec) if direction == "BUY" else round(spot + sl_dist, dec)
-
-    lot, risk_usd = calc_lot_size(snap["pair_key"], sl_dist)
-    if lot is None:
-        return None
-
-    tp1 = round(spot + sl_dist * BREAKEVEN_LOCK_R, dec) if direction == "BUY" else round(spot - sl_dist * BREAKEVEN_LOCK_R, dec)
-    tp2 = round(spot + sl_dist * PRIMARY_RR_TARGET, dec) if direction == "BUY" else round(spot - sl_dist * PRIMARY_RR_TARGET, dec)
-
-    return {
-        "direction": direction,
-        "setup_type": setup_type,
-        "entry": round(spot, dec),
-        "sl": sl_price,
-        "sl_dist": sl_dist,
-        "tp1": tp1,
-        "tp2": tp2,
-        "lot": lot,
-        "risk_usd": risk_usd,
-        "reward_usd": round(risk_usd * PRIMARY_RR_TARGET, 2)
-    }
+    snap["verdict_title"], snap["verdict_detail"] = build_analysis_verdict(snap)
+    return snap
 
 # =====================================================================
-# 11. QUANT VISUAL CHART (CANDLES + VWAP + VALUE AREA + OPTIONS WALLS)
+# 11. QUANT ANALYSIS CHART (CANDLES + VWAP + VALUE AREA + OPTIONS WALLS)
 # =====================================================================
-def generate_quant_chart(snap, trade=None):
+def generate_analysis_chart(snap):
     try:
-        df = snap["df_5m"].tail(72).copy()
+        df   = snap["df_5m"].tail(72).copy()
         info = snap["info"]
-        dec = info["decimals"]
-        amt = snap["amt"]
-        opt = snap["options"]
-        reg = snap["regime"]
+        dec  = info["decimals"]
+        amt  = snap["amt"]
+        opt  = snap["options"]
+        reg  = snap["regime"]
         spot = snap["spot"]
 
         fig = plt.figure(figsize=(10.5, 5.8), dpi=110, facecolor="#ffffff")
-        ax = fig.add_axes([0.02, 0.09, 0.87, 0.80], facecolor="#ffffff")
+        ax  = fig.add_axes([0.02, 0.09, 0.87, 0.80], facecolor="#ffffff")
 
-        n = len(df)
-        x = np.arange(n)
+        n      = len(df)
+        x      = np.arange(n)
         opens  = df["Open"].values.astype(float)
         highs  = df["High"].values.astype(float)
         lows   = df["Low"].values.astype(float)
         closes = df["Close"].values.astype(float)
 
-        # Shaded Value Area (VAH to VAL)
+        # Value Area + VWAP
         ax.axhspan(amt["val"], amt["vah"], color="#3b82f6", alpha=0.07, zorder=1)
-        ax.axhline(amt["vah"], color="#dc2626", linestyle="--", linewidth=0.9, alpha=0.8)
-        ax.axhline(amt["poc"], color="#f59e0b", linestyle="-", linewidth=1.1, alpha=0.9)
-        ax.axhline(amt["val"], color="#059669", linestyle="--", linewidth=0.9, alpha=0.8)
+        ax.axhline(amt["vah"],  color="#dc2626", linestyle="--", linewidth=0.9, alpha=0.8)
+        ax.axhline(amt["poc"],  color="#f59e0b", linestyle="-",  linewidth=1.1, alpha=0.9)
+        ax.axhline(amt["val"],  color="#059669", linestyle="--", linewidth=0.9, alpha=0.8)
         ax.axhline(amt["vwap"], color="#7c3aed", linestyle="-.", linewidth=1.1, alpha=0.9)
 
-        ax.text(1, amt["vah"], f" VAH ({fmt(amt['vah'], dec)})", fontsize=7.5, fontweight="bold", color="#dc2626", va="bottom")
-        ax.text(1, amt["poc"], f" POC ({fmt(amt['poc'], dec)})", fontsize=7.5, fontweight="bold", color="#b45309", va="bottom")
-        ax.text(1, amt["val"], f" VAL ({fmt(amt['val'], dec)})", fontsize=7.5, fontweight="bold", color="#059669", va="top")
+        ax.text(1, amt["vah"],  f" VAH ({fmt(amt['vah'], dec)})",   fontsize=7.5, fontweight="bold", color="#dc2626", va="bottom")
+        ax.text(1, amt["poc"],  f" POC ({fmt(amt['poc'], dec)})",   fontsize=7.5, fontweight="bold", color="#b45309", va="bottom")
+        ax.text(1, amt["val"],  f" VAL ({fmt(amt['val'], dec)})",   fontsize=7.5, fontweight="bold", color="#059669", va="top")
         ax.text(n * 0.45, amt["vwap"], f" VWAP ({fmt(amt['vwap'], dec)})", fontsize=7.5, fontweight="bold", color="#7c3aed", va="bottom")
 
         # Candlesticks
-        bull = closes >= opens
-        bear = ~bull
-        span = max(float(np.max(highs) - np.min(lows)), 1e-6)
+        bull  = closes >= opens
+        bear  = ~bull
+        span  = max(float(np.max(highs) - np.min(lows)), 1e-6)
         min_h = span * 0.004
 
         ax.vlines(x[bull], lows[bull], highs[bull], color="#089981", linewidth=1.1, zorder=4)
@@ -940,7 +818,7 @@ def generate_quant_chart(snap, trade=None):
         ax.bar(x[bull], np.maximum(np.abs(closes[bull] - opens[bull]), min_h), bottom=np.minimum(opens[bull], closes[bull]), width=0.65, color="#089981", zorder=4)
         ax.bar(x[bear], np.maximum(np.abs(closes[bear] - opens[bear]), min_h), bottom=np.minimum(opens[bear], closes[bear]), width=0.65, color="#f23645", zorder=4)
 
-        # Options Walls if within visible range
+        # Options Walls if nearby
         y_lo = min(float(np.min(lows)), amt["val"])
         y_hi = max(float(np.max(highs)), amt["vah"])
         if opt["ok"]:
@@ -951,17 +829,13 @@ def generate_quant_chart(snap, trade=None):
                 ax.axhline(opt["put_wall"], color="#065f46", linestyle=":", linewidth=1.2)
                 ax.text(n - 2, opt["put_wall"], f"OPT PUT WALL {fmt(opt['put_wall'], dec)}", fontsize=7.2, fontweight="bold", color="#065f46", ha="right", va="top")
 
-        # Trade overlay
-        if trade:
-            ax.axhline(trade["entry"], color="#2563eb", linestyle="--", linewidth=1.2)
-            ax.axhline(trade["sl"], color="#f23645", linewidth=1.2)
-            ax.axhline(trade["tp2"], color="#089981", linewidth=1.2)
-            y_lo = min(y_lo, trade["sl"], trade["tp2"])
-            y_hi = max(y_hi, trade["sl"], trade["tp2"])
-
         ax.axhline(spot, color="#0f172a", linestyle=":", linewidth=0.9)
-        ax.text(n + 0.5, spot, f" {fmt(spot, dec)} ", color="#ffffff", fontsize=8, fontweight="bold",
-                va="center", bbox=dict(boxstyle="square,pad=0.2", facecolor="#089981" if closes[-1] >= opens[-1] else "#f23645", edgecolor="none"), clip_on=False)
+        ax.text(
+            n + 0.5, spot, f" {fmt(spot, dec)} ", color="#ffffff", fontsize=8, fontweight="bold",
+            va="center",
+            bbox=dict(boxstyle="square,pad=0.2", facecolor="#089981" if closes[-1] >= opens[-1] else "#f23645", edgecolor="none"),
+            clip_on=False
+        )
 
         ax.set_ylim(y_lo - span * 0.12, y_hi + span * 0.12)
         ax.set_xlim(-1, n + 4)
@@ -975,10 +849,9 @@ def generate_quant_chart(snap, trade=None):
         ax.set_xticks(tick_pos)
         ax.set_xticklabels(tick_lbl, fontsize=8)
 
-        # Header
-        fig.text(0.02, 0.94, f"{info['mt5_name']} • QUANT DASHBOARD (5M AMT + REGIME + OPTIONS)", fontsize=10.2, fontweight="bold", color="#0f172a")
-        fig.text(0.02, 0.905, f"Hurst: {reg['hurst']} | VR: {reg['vr']} | {reg['regime']} | {amt['state_label']}", fontsize=8.5, fontweight="bold", color="#334155")
-        fig.text(0.02, 0.02, f"{snap['window_label']} | Risk Rule: $100 Max · 1 Trade/Day · 1:2 RR", fontsize=8.2, color="#475569")
+        fig.text(0.02, 0.94, f"{info['mt5_name']} • INSTITUTIONAL ANALYSIS (5M AMT + REGIME + OPTIONS)", fontsize=10.2, fontweight="bold", color="#0f172a")
+        fig.text(0.02, 0.905, f"Hurst: {reg['hurst']} | VR: {reg['vr']} | {reg['regime']} | {amt['state_label']}", fontsize=8.4, fontweight="bold", color="#334155")
+        fig.text(0.02, 0.02, f"{snap['window_label']} | Analysis-Only Mode (No Trade Signals)", fontsize=8.2, color="#475569")
 
         buf = io.BytesIO()
         plt.savefig(buf, format="png", dpi=110, facecolor="#ffffff")
@@ -990,9 +863,9 @@ def generate_quant_chart(snap, trade=None):
         return None
 
 # =====================================================================
-# 12. TELEGRAM REPORTS & COMMAND HANDLER
+# 12. TELEGRAM REPORTS & COMMAND HANDLER (ANALYSIS ONLY)
 # =====================================================================
-def format_quant_caption(snap, trade=None):
+def format_analysis_caption(snap, is_regime_shift=False):
     info  = snap["info"]
     dec   = info["decimals"]
     reg   = snap["regime"]
@@ -1000,15 +873,7 @@ def format_quant_caption(snap, trade=None):
     opt   = snap["options"]
     extra = snap["extra"]
 
-    header = (
-        f"🚨 <b>QUANT SIGNAL — {info['mt5_name']} ({trade['direction']})</b> 🚨\n"
-        f"🎯 <b>Entry:</b> <code>{fmt(trade['entry'], dec)}</code> | 💼 <b>Lot:</b> <code>{trade['lot']:.2f}</code>\n"
-        f"🛑 <b>SL:</b> <code>{fmt(trade['sl'], dec)}</code> | 🛡️ <b>1:1 BE:</b> <code>{fmt(trade['tp1'], dec)}</code> | 🎯 <b>1:2 TP:</b> <code>{fmt(trade['tp2'], dec)}</code>\n"
-        f"📌 <b>Setup:</b> {trade['setup_type']}\n\n"
-        if trade else
-        f"🧠 <b>{info['mt5_name']} • LIVE QUANT DASHBOARD</b>\n"
-        f"📍 <b>Live Spot:</b> <code>{fmt(snap['spot'], dec)}</code> | 🕒 {snap['window_label']}\n\n"
-    )
+    tag = "🔔 <b>REGIME SHIFT UPDATE</b> — " if is_regime_shift else "🧠 "
 
     if info["is_crypto"]:
         driver_block = (
@@ -1033,7 +898,12 @@ def format_quant_caption(snap, trade=None):
         f"🧲 <b>Options Positioning:</b> Standby\n\n"
     )
 
-    body = (
+    return (
+        f"{tag}<b>{info['mt5_name']} • MARKET ANALYSIS</b>\n"
+        f"📍 <b>Live Spot:</b> <code>{fmt(snap['spot'], dec)}</code> | 🕒 {snap['window_label']}\n\n"
+        f"📌 <b>Market Verdict:</b>\n"
+        f"• {snap['verdict_title']}\n"
+        f"• <i>{snap['verdict_detail']}</i>\n\n"
         f"📐 <b>Statistical Regime:</b> {reg['regime']}\n"
         f"• <b>Hurst:</b> <code>{reg['hurst']}</code> | <b>Variance Ratio:</b> <code>{reg['vr']}</code>\n\n"
         f"🏛️ <b>Auction Market Theory (AMT):</b>\n"
@@ -1042,31 +912,53 @@ def format_quant_caption(snap, trade=None):
         f"• <b>Session VWAP:</b> <code>{fmt(amt['vwap'], dec)}</code>\n\n"
         f"{driver_block}"
         f"{opt_block}"
-        f"⚖️ <b>Risk Guard:</b> $100 Max/Trade · Trades Today: {trades_today}/{MAX_DAILY_TRADES}"
+        f"ℹ️ <i>Analysis Only — Final decision hamesha aapka hai.</i>"
     )
-    return header + body
 
-def send_quant_report(pair_key):
+def send_analysis_report(pair_key, is_regime_shift=False):
+    send_chat_action("upload_photo")
     snap = build_full_quant_snapshot(pair_key)
     if snap is None:
         send_tg_message(f"⚠️ {pair_key} data load nahi hua, 10 sec baad try karein.")
         return
-    buf = generate_quant_chart(snap)
-    send_tg_photo(format_quant_caption(snap), buf)
+    last_regime_seen[pair_key] = snap["regime"]["mode"]
+    buf = generate_analysis_chart(snap)
+    send_tg_photo(format_analysis_caption(snap, is_regime_shift=is_regime_shift), buf)
 
-def send_status():
-    bal = STARTING_CAPITAL_USD + total_pnl
-    msg = (
-        f"🧠 <b>QUANT BOT STATUS (BTC & GOLD ONLY)</b>\n\n"
-        f"💰 <b>Balance:</b> <code>${bal:,.2f}</code> (Today: <code>${daily_pnl:+.2f}</code>)\n"
-        f"🔢 <b>Trades Today:</b> {trades_today}/{MAX_DAILY_TRADES} | <b>Open:</b> {len(open_trades)}\n"
-        f"📒 <b>Closed Trades:</b> {len(closed_trades)}\n\n"
-        f"⚡ <b>Commands:</b> <code>/gold</code>, <code>/btc</code>, <code>/quant</code>, <code>/status</code>, <code>/reset</code>"
-    )
-    send_tg_message(msg)
+def send_quick_status():
+    lines = ["🧠 <b>LIVE QUANT ANALYSIS SUMMARY (NO TRADES)</b>\n"]
+    for p_key, info in ASSETS.items():
+        snap = build_full_quant_snapshot(p_key)
+        if snap is None:
+            lines.append(f"🔹 <b>{info['mt5_name']}:</b> Data loading...")
+            continue
+        dec = info["decimals"]
+        lines.append(
+            f"🔹 <b>{info['mt5_name']}</b> (<code>{fmt(snap['spot'], dec)}</code>)\n"
+            f"   • Regime: {snap['regime']['regime']} (H:<code>{snap['regime']['hurst']}</code>)\n"
+            f"   • AMT: {snap['amt']['state_label']} | VWAP: <code>{fmt(snap['amt']['vwap'], dec)}</code>\n"
+            f"   • Verdict: {snap['verdict_title']}\n"
+        )
+    lines.append("⚡ Commands: <code>/gold</code>, <code>/btc</code>, <code>/all</code>, <code>/status</code>")
+    send_tg_message("\n".join(lines))
+
+def flush_old_updates():
+    global last_update_id
+    if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
+        return
+    try:
+        r = TELEGRAM_SESSION.get(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates",
+            params={"timeout": 0},
+            timeout=2.5
+        ).json()
+        if r.get("ok") and r.get("result"):
+            last_update_id = r["result"][-1]["update_id"]
+    except Exception:
+        pass
 
 def check_commands():
-    global last_update_id, trades_today, losses_today, daily_pnl, total_pnl, open_trades, closed_trades
+    global last_update_id
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
         return
     try:
@@ -1084,116 +976,66 @@ def check_commands():
                 continue
             txt = msg.get("text", "").strip().lower()
             if txt in ["/status", "status", "/start", "start"]:
-                send_status()
-            elif txt in ["/reset", "reset"]:
-                trades_today, losses_today, daily_pnl, total_pnl = 0, 0, 0.0, 0.0
-                open_trades, closed_trades = [], []
-                send_tg_message("✅ <b>Quant Bot Reset to $5,000.00 (0 Trades).</b>")
-            elif txt in ["/quant", "quant"]:
-                send_quant_report("XAU/USD")
-                send_quant_report("BTC/USD")
+                send_quick_status()
+            elif txt in ["/all", "all", "/quant", "quant", "/analysis", "analysis"]:
+                send_analysis_report("XAU/USD")
+                send_analysis_report("BTC/USD")
             else:
                 for p_key, p_info in ASSETS.items():
                     if txt in p_info["cmd_keys"]:
-                        send_quant_report(p_key)
+                        send_analysis_report(p_key)
                         break
     except Exception:
         pass
 
 # =====================================================================
-# 13. TRADE TRACKING & MAIN SCANNER LOOP
+# 13. BACKGROUND REGIME MONITOR (ANALYSIS ONLY)
 # =====================================================================
-def manage_open_trades(pair_key, spot, dec):
-    global daily_pnl, total_pnl, losses_today
-    for tr in list(open_trades):
-        if tr["pair_key"] != pair_key:
-            continue
-        if not tr["be_locked"]:
-            hit_1r = (tr["direction"] == "BUY" and spot >= tr["tp1"]) or (tr["direction"] == "SELL" and spot <= tr["tp1"])
-            if hit_1r:
-                tr["be_locked"] = True
-                tr["sl"] = tr["entry"]
-                send_tg_message(f"🛡️ <b>1:1 REACHED — {tr['mt5_name']}</b>\nSL ko Entry (<code>{fmt(tr['entry'], dec)}</code>) par shift karein (Risk-Free).")
-
-        hit_tp = (tr["direction"] == "BUY" and spot >= tr["tp2"]) or (tr["direction"] == "SELL" and spot <= tr["tp2"])
-        hit_sl = (tr["direction"] == "BUY" and spot <= tr["sl"]) or (tr["direction"] == "SELL" and spot >= tr["sl"])
-
-        if hit_tp:
-            open_trades.remove(tr)
-            pnl = tr["reward_usd"]
-            daily_pnl += pnl
-            total_pnl += pnl
-            closed_trades.append({**tr, "pnl": pnl, "result": "WIN"})
-            send_tg_message(f"🎯 <b>1:2 TARGET HIT (+${pnl:.2f}) — {tr['mt5_name']}</b>")
-        elif hit_sl:
-            open_trades.remove(tr)
-            pnl = 0.0 if tr["be_locked"] else -tr["risk_usd"]
-            if pnl < 0:
-                losses_today += 1
-            daily_pnl += pnl
-            total_pnl += pnl
-            closed_trades.append({**tr, "pnl": pnl, "result": "BE" if pnl == 0 else "LOSS"})
-            send_tg_message(f"🛑 <b>{'BREAKEVEN EXIT ($0)' if pnl == 0 else f'SL HIT (-${abs(pnl):.2f})'} — {tr['mt5_name']}</b>")
-
-def scan_quant_markets():
-    global current_day_ist, trades_today, losses_today, daily_pnl
-    today = ist_now().date()
-    if today != current_day_ist:
-        current_day_ist = today
-        trades_today, losses_today, daily_pnl = 0, 0, 0.0
-
+def check_regime_shifts():
+    if not AUTO_REGIME_ALERT:
+        return
     for pair_key, info in ASSETS.items():
         check_commands()
         if (not info["is_crypto"]) and (not is_gold_market_open()):
             continue
-
         snap = build_full_quant_snapshot(pair_key)
         if snap is None:
             continue
-
-        manage_open_trades(pair_key, snap["spot"], info["decimals"])
-
-        if trades_today >= MAX_DAILY_TRADES or daily_pnl <= -DAILY_STOP_LOSS_USD or open_trades:
+        curr_mode = snap["regime"]["mode"]
+        prev_mode = last_regime_seen.get(pair_key)
+        if prev_mode is None:
+            last_regime_seen[pair_key] = curr_mode
             continue
-
-        closed_bar_ts = snap["df_5m"].index[-2]
-        if last_signal_candle[pair_key] == closed_bar_ts:
-            continue
-
-        signal = evaluate_quant_signal(snap)
-        if signal:
-            last_signal_candle[pair_key] = closed_bar_ts
-            trades_today += 1
-            open_trades.append({
-                **signal,
-                "pair_key": pair_key,
-                "mt5_name": info["mt5_name"],
-                "be_locked": False
-            })
-            buf = generate_quant_chart(snap, trade=signal)
-            send_tg_photo(format_quant_caption(snap, trade=signal), buf)
+        # Sirf tab inform karo jab market CHOP se nikal kar TRENDING ya MEAN_REVERTING mein aaye
+        if prev_mode == "CHOP" and curr_mode in ("TRENDING", "MEAN_REVERTING"):
+            last_regime_seen[pair_key] = curr_mode
+            buf = generate_analysis_chart(snap)
+            send_tg_photo(format_analysis_caption(snap, is_regime_shift=True), buf)
+        else:
+            last_regime_seen[pair_key] = curr_mode
 
 if __name__ == "__main__":
-    print("Starting Institutional Quant Bot (BTC & Gold Only)...", flush=True)
+    print("Starting Institutional Analysis-Only Bot (BTC & Gold)...", flush=True)
+    flush_old_updates()
+
     send_tg_message(
-        "🧠 <b>QUANT BOT ACTIVE — BTCUSD & XAUUSD ONLY</b>\n"
-        "• <b>Engines:</b> Hurst Regime + AMT Value Area + Options Walls (Deribit/GLD)\n"
-        "• <b>BTC:</b> OI Matrix + Funding Rate + Coinbase Spot Premium\n"
-        "• <b>Gold:</b> US10Y + DXY + USDJPY Lead-Lag + COMEX EFP Basis\n"
-        "• <b>Commands:</b> <code>/gold</code>, <code>/btc</code>, <code>/quant</code>, <code>/status</code>, <code>/reset</code>"
+        "🧠 <b>QUANT ANALYSIS BOT ACTIVE (ANALYSIS ONLY · NO TRADES)</b>\n"
+        "• <b>Markets:</b> XAUUSD & BTCUSD\n"
+        "• <b>Data:</b> Hurst Regime + AMT (VAH/POC/VAL/VWAP) + Options Walls + Macro/OI Flow\n"
+        "• <b>Commands:</b> <code>/gold</code>, <code>/btc</code>, <code>/all</code>, <code>/status</code>"
     )
 
-    start_ts = time.time()
-    last_scan = 0.0
-    is_ci = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
-    max_run = 20400 if is_ci else 999999999
+    start_ts   = time.time()
+    last_check = 0.0
+    is_ci      = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
+    max_run    = 20400 if is_ci else 999999999
 
     while time.time() - start_ts < max_run:
         try:
             check_commands()
-            if time.time() - last_scan >= 20:
-                scan_quant_markets()
-                last_scan = time.time()
+            if time.time() - last_check >= 60:
+                check_regime_shifts()
+                last_check = time.time()
             time.sleep(0.5)
         except KeyboardInterrupt:
             break
