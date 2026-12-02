@@ -54,7 +54,7 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=10)
 
 # =====================================================================
-# 1. CONFIGURATION (COMPETITION WINNING EDITION · MATCH-TRADER v1)
+# 1. CONFIGURATION (COMPETITION WINNING EDITION · AUTO MARGIN-FIT)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
@@ -72,7 +72,7 @@ DAILY_STOP_LOSS_USD  = 5000.0
 OVERALL_MAX_LOSS_USD = 10000.0
 DRAWDOWN_SAFETY_BUF  = 250.0
 
-# Target-First Achievable TP + Matched Tight SL Settings
+# Target-First Achievable TP + Matched Tight SL Settings (Unchanged)
 MIN_RR_RATIO         = 1.30
 TARGET_RR_RATIO      = 1.50
 BE_TRIGGER_TP_PCT    = 0.60
@@ -91,11 +91,11 @@ ASSETS = {
         "decimals": 2,
         "spread_cost": 0.30,
         "min_sl_dist": 2.00,
-        "max_sl_dist": 14.00,        # Upgraded for Gold ~$3,600+ volatility
+        "max_sl_dist": 14.00,
         "min_tp_dist": 4.00,
-        "max_achievable_tp": 22.00,  # Prevents ATR deadlock in NY session
+        "max_achievable_tp": 22.00,
         "min_lot": 0.01,
-        "max_lot": 15.00,
+        "max_lot": 7.00,             # Prop-firm leverage safe cap (+ auto margin step-down)
         "is_crypto": False
     },
     "BTC/USD": {
@@ -112,11 +112,11 @@ ASSETS = {
         "decimals": 2,
         "spread_cost": 22.00,
         "min_sl_dist": 140.00,
-        "max_sl_dist": 900.00,       # Upgraded for NY BTC swings
+        "max_sl_dist": 900.00,
         "min_tp_dist": 240.00,
         "max_achievable_tp": 1450.00,
         "min_lot": 0.01,
-        "max_lot": 15.00,
+        "max_lot": 3.50,             # Crypto leverage safe cap (+ auto margin step-down)
         "is_crypto": True
     }
 }
@@ -144,7 +144,7 @@ _ist_init            = datetime.now(timezone.utc) + timedelta(hours=5, minutes=3
 current_day_ist      = _ist_init.date()
 
 # =====================================================================
-# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (VERIFIED v1 ENDPOINTS)
+# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (WITH AUTO MARGIN STEP-DOWN)
 # =====================================================================
 def _is_mt_token_ready():
     return bool(MATCH_TRADER_TOKEN and MATCH_TRADER_TOKEN != "YOUR_MATCH_TRADER_TOKEN")
@@ -185,58 +185,102 @@ def mt_check_account():
     except Exception as e:
         return {"ok": False, "status": f"⚠️ Connection Error: {str(e)[:80]}", "equity": None, "access": "ERR"}
 
-def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, dec=2, comment="MasterBot"):
+def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, dec=2, min_lot=0.01, comment="MasterBot"):
+    """
+    Verified Match-Trader POST /v1/positions with Automatic Margin Step-Down:
+    Agar 409 Not Enough Margin ya volume limit aaye, toh fresh Idempotency-Key ke saath
+    lot size step-down karke turant maximum safe lot execute karta hai.
+    """
     if not AUTO_TRADE_ENABLED:
-        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "position_id": None}
+        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "position_id": None, "executed_lot": volume}
     if not _is_mt_token_ready():
-        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Missing (Signal Only)", "position_id": None}
+        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Missing (Signal Only)", "position_id": None, "executed_lot": volume}
 
-    url = f"{MATCH_TRADER_BASE_URL}/v1/positions"
-    payload = {
-        "symbol": str(broker_symbol),
-        "side": direction.upper(),
-        "volume": round(float(volume), 2),
-        "tpPrice": round(float(tp_price), dec),
-        "slPrice": round(float(sl_price), dec),
-        "comment": str(comment)[:32]
-    }
+    url         = f"{MATCH_TRADER_BASE_URL}/v1/positions"
+    multipliers = [1.0, 0.72, 0.52, 0.36, 0.24, 0.14]
+    tried_vols  = []
+    last_err    = ""
+    last_code   = 0
 
-    try:
-        r = HTTP_SESSION.post(
-            url,
-            json=payload,
-            headers=_mt_headers(with_idempotency=True),
-            timeout=10.0
-        )
-        if r.status_code in (200, 201):
-            pos_id = None
-            try:
-                data = r.json()
-                if isinstance(data, dict):
-                    pos_id = (
-                        data.get("id")
-                        or data.get("positionId")
-                        or data.get("orderId")
-                        or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("id")
-                    )
-                elif isinstance(data, (str, int)):
-                    pos_id = str(data)
-            except Exception:
-                txt = (r.text or "").strip().strip('"')
-                if txt and len(txt) < 80:
-                    pos_id = txt
-            return {"ok": True, "status": f"✅ AUTO-EXECUTED (ID: {pos_id or 'OK'})", "position_id": pos_id}
+    for idx, mult in enumerate(multipliers):
+        try_vol = max(min_lot, round(float(volume) * mult, 2))
+        if try_vol in tried_vols:
+            continue
+        tried_vols.append(try_vol)
 
-        err_msg = (r.text or "")[:150]
+        payload = {
+            "symbol": str(broker_symbol),
+            "side": direction.upper(),
+            "volume": try_vol,
+            "tpPrice": round(float(tp_price), dec),
+            "slPrice": round(float(sl_price), dec),
+            "comment": str(comment)[:32]
+        }
+
         try:
-            err_j = r.json()
-            if isinstance(err_j, dict):
-                err_msg = f"{err_j.get('title', '')} - {err_j.get('detail', err_j.get('type', ''))}".strip(" -")
-        except Exception:
-            pass
-        return {"ok": False, "status": f"❌ Reject ({r.status_code}): {err_msg[:130]}", "position_id": None}
-    except Exception as e:
-        return {"ok": False, "status": f"❌ API Error: {str(e)[:120]}", "position_id": None}
+            r = HTTP_SESSION.post(
+                url,
+                json=payload,
+                headers=_mt_headers(with_idempotency=True),
+                timeout=10.0
+            )
+            last_code = r.status_code
+
+            if r.status_code in (200, 201):
+                pos_id = None
+                try:
+                    data = r.json()
+                    if isinstance(data, dict):
+                        pos_id = (
+                            data.get("id")
+                            or data.get("positionId")
+                            or data.get("orderId")
+                            or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("id")
+                        )
+                    elif isinstance(data, (str, int)):
+                        pos_id = str(data)
+                except Exception:
+                    txt = (r.text or "").strip().strip('"')
+                    if txt and len(txt) < 80:
+                        pos_id = txt
+                adj_note = f" [Margin-Fit: {try_vol:.2f} Lot]" if idx > 0 else ""
+                return {
+                    "ok": True,
+                    "status": f"✅ AUTO-EXECUTED (ID: {pos_id or 'OK'}){adj_note}",
+                    "position_id": pos_id,
+                    "executed_lot": try_vol
+                }
+
+            err_msg = (r.text or "")[:150]
+            try:
+                err_j = r.json()
+                if isinstance(err_j, dict):
+                    err_msg = f"{err_j.get('title', '')} - {err_j.get('detail', err_j.get('type', ''))}".strip(" -")
+            except Exception:
+                pass
+            last_err = err_msg
+
+            low_err = err_msg.lower()
+            is_margin_or_vol = (
+                (r.status_code == 409 and "margin" in low_err)
+                or ("not enough margin" in low_err)
+                or ("insufficient margin" in low_err)
+                or (r.status_code == 400 and "volume" in low_err)
+            )
+            if is_margin_or_vol and idx < len(multipliers) - 1:
+                print(f"Margin/Vol Step-Down ({broker_symbol}): {try_vol} lot rejected ({err_msg}), retrying smaller...", flush=True)
+                time.sleep(0.25)
+                continue
+            break
+        except Exception as e:
+            return {"ok": False, "status": f"❌ API Error: {str(e)[:120]}", "position_id": None, "executed_lot": volume}
+
+    return {
+        "ok": False,
+        "status": f"❌ Reject ({last_code}): {last_err[:130]}",
+        "position_id": None,
+        "executed_lot": volume
+    }
 
 def mt_move_sl_to_breakeven(position_id, entry_price, dec=2):
     if not AUTO_TRADE_ENABLED or not _is_mt_token_ready() or not position_id:
@@ -697,7 +741,7 @@ def detect_swings(df, left=2, right=2):
     return sw_h, sw_l
 
 # =====================================================================
-# 6. MASTER SMC ENGINE
+# 6. MASTER SMC ENGINE (UNCHANGED)
 # =====================================================================
 def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     atr_15m = max(compute_atr(df_15m, 14), 1e-6)
@@ -874,7 +918,7 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     }
 
 # =====================================================================
-# 7. MASTER ICT ENGINE
+# 7. MASTER ICT ENGINE (UNCHANGED)
 # =====================================================================
 def fetch_live_smt_divergence(pair_key, df_5m):
     cached = smt_cache.get(pair_key)
@@ -1091,7 +1135,7 @@ def compute_master_ict(df_5m, df_15m, spot, dec=2, is_crypto=False, smt_data=Non
     }
 
 # =====================================================================
-# 8. QUANT ENGINES
+# 8. QUANT ENGINES (UNCHANGED)
 # =====================================================================
 def compute_regime_metrics(df_5m):
     closes = df_5m["Close"].tail(96).values.astype(float)
@@ -1345,7 +1389,7 @@ def fetch_gold_macro_lead_lag(live_gold_spot):
     return data
 
 # =====================================================================
-# 9. COMPETITION DRAWDOWN GUARD + FIXED TARGET-FIRST TP/SL ENGINE
+# 9. COMPETITION DRAWDOWN GUARD + TARGET-FIRST TP/SL ENGINE (UNCHANGED)
 # =====================================================================
 def get_available_trade_risk():
     open_risk   = sum(t["risk_usd"] for t in open_trades if not t.get("be_locked"))
@@ -1373,12 +1417,6 @@ def calc_lot_size(pair_key, sl_dist, risk_budget_usd):
     return lot, actual_risk
 
 def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
-    """
-    FIXED TARGET-FIRST LOGIC (No ATR Deadlock):
-    1. Dynamic realistic TP bounds tailored for Gold $3,600+ & BTC $60,000+ volatility.
-    2. Finds nearest achievable front-run structural magnet (BSL/SSL, VAH/VAL, POC, VWAP, OB/Breaker, Wall).
-    3. Sizes tight SL matched to that achievable TP (min 1:1.30 RR) + Auto 60% BE.
-    """
     info  = snap["info"]
     dec   = info["decimals"]
     atr   = snap["atr_5m"]
@@ -1389,7 +1427,6 @@ def build_achievable_tp_and_matched_sl(snap, direction, entry, risk_budget_usd):
     opt   = snap["options"]
 
     front_run   = max(atr * 0.15, info["spread_cost"] * 1.5)
-    # Prevent ATR spike from ever pushing min_tp_dist above max_achievable_tp
     atr_min_tp  = min(atr * 1.35, info["max_achievable_tp"] * 0.55)
     min_tp_dist = max(info["min_tp_dist"], info["min_sl_dist"] * MIN_RR_RATIO, atr_min_tp)
     max_tp_dist = max(min(info["max_achievable_tp"], max(atr * 3.5, min_tp_dist * 1.6)), min_tp_dist * 1.35)
@@ -1555,13 +1592,6 @@ def build_full_master_snapshot(pair_key):
     }
 
 def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
-    """
-    Competition-Ready 3-Mode Master Signal Engine:
-    1. SMC Only   -> Trade (No silent CHOP or -1 noise blocks)
-    2. ICT Only   -> Trade (No silent CHOP or -1 noise blocks)
-    3. SMC + ICT  -> Trade (Even catches Discount/Premium reversals on 1H RANGING)
-    Returns: (signal_dict_or_None, reason_text)
-    """
     info  = snap["info"]
     dec   = info["decimals"]
     df_5m = snap["df_5m"]
@@ -1595,7 +1625,6 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
     ict_triggers, ict_confirms = [], []
     direction = None
 
-    # ==================== BUY SIDE ====================
     if cl0 > o0 and close_pos >= 0.58 and (h1_bias == "BULLISH" or (is_ranging_rev and smc["pos_pct"] <= 46.0)):
         if smc["pos_pct"] > 80.0 and amt["state"] != "ACCEPT_ABOVE":
             return None, f"Extreme Premium ({smc['pos_pct']:.0f}%) — BUY skip"
@@ -1624,7 +1653,6 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 
         direction = "BUY"
 
-    # ==================== SELL SIDE ====================
     elif cl0 < o0 and close_pos <= 0.42 and (h1_bias == "BEARISH" or (is_ranging_rev and smc["pos_pct"] >= 54.0)):
         if smc["pos_pct"] < 20.0 and amt["state"] != "ACCEPT_BELOW":
             return None, f"Extreme Discount ({smc['pos_pct']:.0f}%) — SELL skip"
@@ -1677,7 +1705,6 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
         conf_cnt = len(smc_confirms) + len(ict_confirms)
         return None, f"{direction} candle OK, waiting Trigger ({trig_cnt}) + 5M Confirm ({conf_cnt})"
 
-    # If 1H is RANGING, require combined SMC + ICT reversal confluence for safety
     if is_ranging_rev and setup_source != "SMC + ICT":
         return None, f"1H RANGING — single {setup_source} skipped (SMC+ICT combo chahiye)"
 
@@ -1825,7 +1852,7 @@ def generate_master_chart(snap, signal=None):
         return None
 
 # =====================================================================
-# 11. TELEGRAM MESSAGES, REPORTS & COMMANDS (INCLUDING /why)
+# 11. TELEGRAM MESSAGES, REPORTS & COMMANDS
 # =====================================================================
 def _zone_txt(z, dec):
     return f"<code>{fmt(z['bot'], dec)}–{fmt(z['top'], dec)}</code>" if z else "None"
@@ -1909,7 +1936,7 @@ def format_analysis_caption(snap, section="ALL"):
         f"• <b>AMT:</b> {esc(amt['state_label'])} | VWAP: <code>{fmt(amt['vwap'], dec)}</code>\n"
         f"• <b>Drivers:</b> {esc(drv)}\n"
         f"• <b>Options ({esc(opt['source'])}):</b> {opt_s}\n\n"
-        f"🤖 <b>Match-Trader Auto:</b> {mt_st} | $2,000 Risk · Unlimited Setups (London + NY Only)"
+        f"🤖 <b>Match-Trader Auto:</b> {mt_st} | Auto Margin-Fit · Unlimited Setups (London + NY Only)"
     )
 
     if section == "SMC":
@@ -2143,7 +2170,7 @@ def scan_markets():
             last_skip_reason[pair_key] = "Trade already open on this pair"
             continue
         if utc_now() < pair_cooldown_until[pair_key]:
-            last_skip_reason[pair_key] = "Post-trade cooldown (10–15 min)"
+            last_skip_reason[pair_key] = "Post-trade cooldown"
             continue
 
         closed_ts = snap["df_5m"].index[-2]
@@ -2154,7 +2181,6 @@ def scan_markets():
         last_skip_reason[pair_key] = reason
         if sig:
             last_signal_candle[pair_key] = closed_ts
-            trades_today += 1
 
             exec_res = mt_open_market_order(
                 info["broker_symbol"],
@@ -2163,31 +2189,47 @@ def scan_markets():
                 sig["sl"],
                 sig["tp2"],
                 dec=info["decimals"],
+                min_lot=info["min_lot"],
                 comment=f"{sig['setup_source']} {sig['direction']}"
             )
 
-            open_trades.append({
-                **sig,
-                "pair_key": pair_key,
-                "mt5_name": info["mt5_name"],
-                "broker_symbol": info["broker_symbol"],
-                "mt_position_id": exec_res.get("position_id"),
-                "be_locked": False
-            })
+            # Adjust lot / risk / reward to match actual executed margin-fit volume
+            exec_lot = exec_res.get("executed_lot") or sig["lot"]
+            if exec_res["ok"] and abs(exec_lot - sig["lot"]) >= 0.01:
+                eff_sl       = sig["sl_dist"] + info["spread_cost"]
+                loss_per_lot = eff_sl * (100.0 if not info["is_crypto"] else 1.0)
+                sig["lot"]        = round(exec_lot, 2)
+                sig["risk_usd"]   = round(exec_lot * loss_per_lot, 2)
+                sig["reward_usd"] = round(sig["risk_usd"] * sig["actual_rr"], 2)
+
+            # Track in open_trades ONLY if genuinely executed (no ghost trades on reject)
+            if exec_res["ok"] or (not AUTO_TRADE_ENABLED):
+                trades_today += 1
+                open_trades.append({
+                    **sig,
+                    "pair_key": pair_key,
+                    "mt5_name": info["mt5_name"],
+                    "broker_symbol": info["broker_symbol"],
+                    "mt_position_id": exec_res.get("position_id"),
+                    "be_locked": False
+                })
+            else:
+                pair_cooldown_until[pair_key] = utc_now() + timedelta(minutes=2)
+
             buf = generate_master_chart(snap, signal=sig)
             send_tg_photo(format_signal_caption(snap, sig, exec_res), buf)
 
 if __name__ == "__main__":
-    print("Starting Upgraded Match-Trader Competition Auto-Bot...", flush=True)
+    print("Starting Auto Margin-Fit Match-Trader Competition Bot...", flush=True)
     flush_old_updates()
     acct_check = mt_check_account()
 
     send_tg_message(
-        "⚡ <b>COMPETITION AUTO-BOT UPGRADED & ACTIVE (MATCH-TRADER v1)</b>\n"
+        "⚡ <b>COMPETITION AUTO-BOT ACTIVE (AUTO MARGIN-FIT ENABLED)</b>\n"
         f"• <b>Match-Trader Status:</b> {esc(acct_check['status'])}\n"
-        "• <b>Fixes Applied:</b> Gold/BTC Volatility Cap Upgraded · No ATR Deadlock · No CHOP/-1 Noise Blocks · 1H Range Reversal Active\n"
+        "• <b>Margin Protection:</b> Auto Lot Step-Down ON (409 Margin Reject Fixed · No Ghost Trades)\n"
         "• <b>Markets:</b> XAUUSD & BTCUSD (London + NY Only · Asia OFF)\n"
-        "• <b>Risk Guard:</b> $2,000/Trade · Unlimited Setups · Daily -$5k / Overall -$10k\n"
+        "• <b>Risk Guard:</b> Up to $2,000/Trade · Unlimited Setups · Daily -$5k / Overall -$10k\n"
         "• <b>Commands:</b> <code>/why</code>, <code>/gold</code>, <code>/btc</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/status</code>, <code>/reset</code>"
     )
 
