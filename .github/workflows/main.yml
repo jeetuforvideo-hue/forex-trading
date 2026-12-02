@@ -2,8 +2,13 @@ name: Forex Pro Trading Bot 24x5
 
 on:
   schedule:
-    - cron: '0 */6 * * 1-5'
+    # Mon-Fri London + NY Sessions (06:00, 12:00, 18:00 UTC)
+    - cron: '0 6,12,18 * * 1-5'
   workflow_dispatch:
+
+concurrency:
+  group: forex-pro-competition-bot
+  cancel-in-progress: true
 
 jobs:
   run-forex-bot:
@@ -16,14 +21,19 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
 
       - name: Install Libraries
         run: |
           python -m pip install --upgrade pip
-          python -m pip install yfinance pandas numpy requests matplotlib
+          python -m pip install yfinance pandas numpy requests matplotlib tzdata
 
       - name: Run Forex Pro Bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          MATCH_TRADER_TOKEN: ${{ secrets.MATCH_TRADER_TOKEN }}
+          MATCH_TRADER_BASE_URL: "https://trader-api.match-trader.com"
+          AUTO_TRADE_ENABLED: "true"
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
         run: python forex_bot.py
