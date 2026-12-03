@@ -54,7 +54,7 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=10)
 
 # =====================================================================
-# 1. CONFIGURATION (COMPETITION WINNING EDITION · AUTO MARGIN-FIT)
+# 1. CONFIGURATION (COMPETITION WINNING EDITION · UNIVERSAL BTC+GOLD FIT)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
@@ -82,6 +82,7 @@ ASSETS = {
     "XAU/USD": {
         "mt5_name": "XAUUSD",
         "broker_symbol": "XAUUSD",
+        "symbol_aliases": ["XAUUSD", "XAU/USD", "GOLD"],
         "title": "Gold Spot / USD",
         "cmd_keys": ["/gold", "gold", "/xauusd", "xauusd"],
         "tv_tickers": ["ICMARKETS:XAUUSD", "PEPPERSTONE:XAUUSD", "OANDA:XAUUSD", "FOREXCOM:XAUUSD"],
@@ -95,12 +96,13 @@ ASSETS = {
         "min_tp_dist": 4.00,
         "max_achievable_tp": 22.00,
         "min_lot": 0.01,
-        "max_lot": 7.00,             # Prop-firm leverage safe cap (+ auto margin step-down)
+        "max_lot": 7.00,
         "is_crypto": False
     },
     "BTC/USD": {
         "mt5_name": "BTCUSD",
         "broker_symbol": "BTCUSD",
+        "symbol_aliases": ["BTCUSD", "BTC/USD", "BTCUSDT", "BITCOIN"],
         "title": "Bitcoin / USD",
         "cmd_keys": ["/btc", "btc", "/btcusd", "btcusd"],
         "tv_tickers": ["ICMARKETS:BTCUSD", "PEPPERSTONE:BTCUSD", "COINBASE:BTCUSD", "BINANCE:BTCUSDT"],
@@ -116,7 +118,7 @@ ASSETS = {
         "min_tp_dist": 240.00,
         "max_achievable_tp": 1450.00,
         "min_lot": 0.01,
-        "max_lot": 3.50,             # Crypto leverage safe cap (+ auto margin step-down)
+        "max_lot": 1.50,             # 1:2 crypto leverage safe cap (+ universal step-down)
         "is_crypto": True
     }
 }
@@ -125,6 +127,7 @@ ASSETS = {
 ohlc_cache           = {}
 options_cache        = {}
 smt_cache            = {}
+mt_symbol_cache      = {"ts": 0.0, "items": []}
 macro_cache          = {"ts": 0.0, "data": None}
 btc_micro_cache      = {"ts": 0.0, "data": None}
 news_cache           = {"ts": 0.0, "events": []}
@@ -144,7 +147,7 @@ _ist_init            = datetime.now(timezone.utc) + timedelta(hours=5, minutes=3
 current_day_ist      = _ist_init.date()
 
 # =====================================================================
-# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (WITH AUTO MARGIN STEP-DOWN)
+# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (LIVE SPEC + QUOTE + STEP-DOWN)
 # =====================================================================
 def _is_mt_token_ready():
     return bool(MATCH_TRADER_TOKEN and MATCH_TRADER_TOKEN != "YOUR_MATCH_TRADER_TOKEN")
@@ -159,11 +162,149 @@ def _mt_headers(with_idempotency=False):
         hdr["Idempotency-Key"] = str(uuid.uuid4())
     return hdr
 
+def _norm_sym(s):
+    return re.sub(r"[^A-Z0-9]", "", str(s or "").upper())
+
+def mt_round_volume(vol, vmin=0.01, vmax=100.0, vstep=0.01):
+    try:
+        vstep = max(float(vstep or 0.01), 0.001)
+        vmin  = max(float(vmin or 0.01), vstep)
+        vmax  = max(float(vmax or 100.0), vmin)
+        v     = min(max(float(vol), vmin), vmax)
+        steps = int(round((v - vmin) / vstep))
+        res   = min(vmax, max(vmin, vmin + steps * vstep))
+        step_str = f"{vstep:.4f}".rstrip("0")
+        prec = len(step_str.split(".")[1]) if "." in step_str else 0
+        return round(res, prec) if prec > 0 else float(int(round(res)))
+    except Exception:
+        return round(max(float(vol), 0.01), 2)
+
+def mt_fetch_all_symbols(force=False):
+    if not _is_mt_token_ready():
+        return []
+    now_ts = time.time()
+    if (not force) and mt_symbol_cache["items"] and (now_ts - mt_symbol_cache["ts"]) < 1800:
+        return mt_symbol_cache["items"]
+    try:
+        r = HTTP_SESSION.get(
+            f"{MATCH_TRADER_BASE_URL}/v1/symbols",
+            headers=_mt_headers(with_idempotency=False),
+            timeout=6.0
+        )
+        if r.status_code == 200 and r.content:
+            raw = r.json()
+            items = raw if isinstance(raw, list) else (raw.get("symbols") or raw.get("data") or raw.get("items") or [])
+            if isinstance(items, list) and items:
+                mt_symbol_cache["items"] = items
+                mt_symbol_cache["ts"] = now_ts
+                return items
+    except Exception as e:
+        print(f"MT Symbols Fetch Warning: {e}", flush=True)
+    return mt_symbol_cache["items"]
+
+def mt_resolve_symbol_spec(pair_key):
+    info = ASSETS[pair_key]
+    fallback = {
+        "symbol": info["broker_symbol"],
+        "min_lot": info["min_lot"],
+        "max_lot": info["max_lot"],
+        "step": 0.01,
+        "digits": info["decimals"],
+        "matched": False
+    }
+    items = mt_fetch_all_symbols()
+    if not items:
+        return fallback
+
+    aliases = [_norm_sym(a) for a in info.get("symbol_aliases", [info["broker_symbol"]])]
+    chosen = None
+
+    # 1. Exact normalized match
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        sym_raw = it.get("symbol") or it.get("name") or it.get("instrument") or ""
+        if _norm_sym(sym_raw) in aliases:
+            chosen = it
+            break
+
+    # 2. Prefix match (e.g. BTCUSD.p, BTCUSD.raw, XAUUSDm)
+    if chosen is None:
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            sym_n = _norm_sym(it.get("symbol") or it.get("name") or it.get("instrument") or "")
+            if any(sym_n.startswith(a) for a in aliases):
+                chosen = it
+                break
+
+    if chosen is None:
+        return fallback
+
+    sym_name = str(chosen.get("symbol") or chosen.get("name") or info["broker_symbol"])
+    vmin = float(chosen.get("volumeMin") or chosen.get("minVolume") or chosen.get("minOrderVolume") or info["min_lot"])
+    vmax_broker = float(chosen.get("volumeMax") or chosen.get("maxVolume") or chosen.get("maxOrderVolume") or info["max_lot"])
+    vstep = float(chosen.get("volumeStep") or chosen.get("stepVolume") or chosen.get("volumeIncrement") or 0.01)
+    digits = int(chosen.get("pricePrecision") or chosen.get("digits") or info["decimals"])
+
+    return {
+        "symbol": sym_name,
+        "min_lot": max(vmin, 0.01),
+        "max_lot": min(vmax_broker, info["max_lot"]),
+        "step": max(vstep, 0.01),
+        "digits": digits,
+        "matched": True
+    }
+
+def mt_get_live_quote(broker_symbol):
+    if not _is_mt_token_ready():
+        return None
+    endpoints = [
+        (f"{MATCH_TRADER_BASE_URL}/v1/quotes", {"symbols": broker_symbol}),
+        (f"{MATCH_TRADER_BASE_URL}/v1/quotes/{broker_symbol}", None),
+        (f"{MATCH_TRADER_BASE_URL}/v1/quotes", None),
+    ]
+    target_norm = _norm_sym(broker_symbol)
+    for url, params in endpoints:
+        try:
+            r = HTTP_SESSION.get(
+                url,
+                params=params,
+                headers=_mt_headers(with_idempotency=False),
+                timeout=3.0
+            )
+            if r.status_code != 200 or not r.content:
+                continue
+            raw = r.json()
+            candidates = []
+            if isinstance(raw, list):
+                candidates = raw
+            elif isinstance(raw, dict):
+                if "bid" in raw or "ask" in raw:
+                    candidates = [raw]
+                else:
+                    candidates = raw.get("quotes") or raw.get("data") or raw.get("items") or []
+
+            for q in candidates:
+                if not isinstance(q, dict):
+                    continue
+                q_sym = q.get("symbol") or q.get("instrument") or broker_symbol
+                if len(candidates) == 1 or _norm_sym(q_sym) == target_norm:
+                    bid = q.get("bid") or q.get("bidPrice")
+                    ask = q.get("ask") or q.get("askPrice")
+                    if bid is not None and ask is not None:
+                        b_f, a_f = float(bid), float(ask)
+                        if b_f > 0 and a_f > 0:
+                            return {"bid": b_f, "ask": a_f}
+        except Exception:
+            continue
+    return None
+
 def mt_check_account():
     if not AUTO_TRADE_ENABLED:
-        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "equity": None, "access": "OFF"}
+        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "equity": None, "free_margin": None, "access": "OFF"}
     if not _is_mt_token_ready():
-        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Not Set", "equity": None, "access": "NO_TOKEN"}
+        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Not Set", "equity": None, "free_margin": None, "access": "NO_TOKEN"}
     try:
         r = HTTP_SESSION.get(
             f"{MATCH_TRADER_BASE_URL}/v1/account",
@@ -175,35 +316,95 @@ def mt_check_account():
             access = data.get("accessRight") or "FULL"
             bal    = data.get("balance")
             eq     = data.get("equity")
-            eq_txt = f" | Equity: ${float(eq):,.2f}" if eq is not None else (f" | Bal: ${float(bal):,.2f}" if bal is not None else "")
-            return {"ok": True, "status": f"✅ CONNECTED ({access}){eq_txt}", "equity": eq, "access": access}
-        if r.status_code == 401:
-            return {"ok": False, "status": "❌ 401 Invalid/Expired Token", "equity": None, "access": "401"}
-        if r.status_code == 403:
-            return {"ok": False, "status": "⚠️ 403 Account Read Scope Missing", "equity": None, "access": "403"}
-        return {"ok": False, "status": f"⚠️ API Status {r.status_code}", "equity": None, "access": str(r.status_code)}
-    except Exception as e:
-        return {"ok": False, "status": f"⚠️ Connection Error: {str(e)[:80]}", "equity": None, "access": "ERR"}
+            fm     = data.get("freeMargin") or data.get("marginFree") or data.get("availableMargin")
 
-def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, dec=2, min_lot=0.01, comment="MasterBot"):
+            # Also check /v1/account-summary for live Balance, Equity & Free Margin
+            try:
+                rs = HTTP_SESSION.get(
+                    f"{MATCH_TRADER_BASE_URL}/v1/account-summary",
+                    headers=_mt_headers(with_idempotency=False),
+                    timeout=4.0
+                )
+                if rs.status_code == 200 and rs.content:
+                    sd = rs.json()
+                    if isinstance(sd, dict):
+                        eq  = sd.get("equity") if sd.get("equity") is not None else eq
+                        bal = sd.get("balance") if sd.get("balance") is not None else bal
+                        fm  = (
+                            sd.get("freeMargin")
+                            if sd.get("freeMargin") is not None
+                            else (sd.get("marginFree") if sd.get("marginFree") is not None else fm)
+                        )
+            except Exception:
+                pass
+
+            parts = [f"✅ CONNECTED ({access})"]
+            if eq is not None:
+                parts.append(f"Eq: ${float(eq):,.2f}")
+            elif bal is not None:
+                parts.append(f"Bal: ${float(bal):,.2f}")
+            if fm is not None:
+                parts.append(f"FreeMgn: ${float(fm):,.2f}")
+
+            return {"ok": True, "status": " | ".join(parts), "equity": eq, "free_margin": fm, "access": access}
+        if r.status_code == 401:
+            return {"ok": False, "status": "❌ 401 Invalid/Expired Token", "equity": None, "free_margin": None, "access": "401"}
+        if r.status_code == 403:
+            return {"ok": False, "status": "⚠️ 403 Account Read Scope Missing", "equity": None, "free_margin": None, "access": "403"}
+        return {"ok": False, "status": f"⚠️ API Status {r.status_code}", "equity": None, "free_margin": None, "access": str(r.status_code)}
+    except Exception as e:
+        return {"ok": False, "status": f"⚠️ Connection Error: {str(e)[:80]}", "equity": None, "free_margin": None, "access": "ERR"}
+
+def mt_open_market_order(pair_key, direction, volume, sl_price, tp_price, sl_dist, tp_dist, dec=2, comment="MasterBot"):
     """
-    Verified Match-Trader POST /v1/positions with Automatic Margin Step-Down:
-    Agar 409 Not Enough Margin ya volume limit aaye, toh fresh Idempotency-Key ke saath
-    lot size step-down karke turant maximum safe lot execute karta hai.
+    Verified Match-Trader POST /v1/positions with:
+    1. Auto Broker Symbol + Volume Step/Min/Max sync (/v1/symbols)
+    2. Live Broker Bid/Ask SL-TP anchoring (/v1/quotes)
+    3. Universal 409 / 400 Auto Lot Step-Down (fixes generic 'Trading operation failed' on BTCUSD)
     """
+    info = ASSETS[pair_key]
     if not AUTO_TRADE_ENABLED:
-        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "position_id": None, "executed_lot": volume}
+        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "position_id": None, "executed_lot": volume, "broker_entry": None, "sl": sl_price, "tp": tp_price}
     if not _is_mt_token_ready():
-        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Missing (Signal Only)", "position_id": None, "executed_lot": volume}
+        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Missing (Signal Only)", "position_id": None, "executed_lot": volume, "broker_entry": None, "sl": sl_price, "tp": tp_price}
+
+    spec          = mt_resolve_symbol_spec(pair_key)
+    broker_symbol = spec["symbol"]
+    vmin          = spec["min_lot"]
+    vmax          = spec["max_lot"]
+    vstep         = spec["step"]
+    p_dec         = spec["digits"]
+
+    # Anchor SL & TP to Match-Trader's real live Bid/Ask if available (prevents price mismatch rejects)
+    broker_entry = None
+    live_q = mt_get_live_quote(broker_symbol)
+    if live_q:
+        raw_entry = live_q["ask"] if direction.upper() == "BUY" else live_q["bid"]
+        ref_mid   = (sl_price + tp_price) / 2.0
+        if raw_entry > 0 and abs(raw_entry - ref_mid) < raw_entry * 0.08:
+            broker_entry = round(raw_entry, p_dec)
+            if direction.upper() == "BUY":
+                sl_price = round(broker_entry - sl_dist, p_dec)
+                tp_price = round(broker_entry + tp_dist, p_dec)
+            else:
+                sl_price = round(broker_entry + sl_dist, p_dec)
+                tp_price = round(broker_entry - tp_dist, p_dec)
 
     url         = f"{MATCH_TRADER_BASE_URL}/v1/positions"
-    multipliers = [1.0, 0.72, 0.52, 0.36, 0.24, 0.14]
+    start_vol   = mt_round_volume(min(float(volume), vmax), vmin, vmax, vstep)
+    multipliers = [1.0, 0.65, 0.40, 0.25, 0.15, 0.08, 0.04, 0.0]
     tried_vols  = []
     last_err    = ""
     last_code   = 0
 
+    fatal_keywords = [
+        "market closed", "trading disabled", "not authorized",
+        "forbidden", "symbol not found", "unknown symbol", "account disabled"
+    ]
+
     for idx, mult in enumerate(multipliers):
-        try_vol = max(min_lot, round(float(volume) * mult, 2))
+        target_v = vmin if mult == 0.0 else (start_vol * mult)
+        try_vol  = mt_round_volume(target_v, vmin, vmax, vstep)
         if try_vol in tried_vols:
             continue
         tried_vols.append(try_vol)
@@ -212,8 +413,8 @@ def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, d
             "symbol": str(broker_symbol),
             "side": direction.upper(),
             "volume": try_vol,
-            "tpPrice": round(float(tp_price), dec),
-            "slPrice": round(float(sl_price), dec),
+            "tpPrice": round(float(tp_price), p_dec),
+            "slPrice": round(float(sl_price), p_dec),
             "comment": str(comment)[:32]
         }
 
@@ -248,10 +449,13 @@ def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, d
                     "ok": True,
                     "status": f"✅ AUTO-EXECUTED (ID: {pos_id or 'OK'}){adj_note}",
                     "position_id": pos_id,
-                    "executed_lot": try_vol
+                    "executed_lot": try_vol,
+                    "broker_entry": broker_entry,
+                    "sl": round(float(sl_price), p_dec),
+                    "tp": round(float(tp_price), p_dec)
                 }
 
-            err_msg = (r.text or "")[:150]
+            err_msg = (r.text or "")[:180]
             try:
                 err_j = r.json()
                 if isinstance(err_j, dict):
@@ -259,27 +463,35 @@ def mt_open_market_order(broker_symbol, direction, volume, sl_price, tp_price, d
             except Exception:
                 pass
             last_err = err_msg
+            print(f"MT Order Reject ({broker_symbol} {direction} {try_vol} lot, HTTP {r.status_code}): {err_msg}", flush=True)
 
             low_err = err_msg.lower()
-            is_margin_or_vol = (
-                (r.status_code == 409 and "margin" in low_err)
-                or ("not enough margin" in low_err)
-                or ("insufficient margin" in low_err)
-                or (r.status_code == 400 and "volume" in low_err)
-            )
-            if is_margin_or_vol and idx < len(multipliers) - 1:
-                print(f"Margin/Vol Step-Down ({broker_symbol}): {try_vol} lot rejected ({err_msg}), retrying smaller...", flush=True)
-                time.sleep(0.25)
+            is_fatal = any(k in low_err for k in fatal_keywords)
+
+            # Retry smaller volume on ANY non-fatal 409 or 400 (handles generic 'Trading operation failed')
+            if (r.status_code in (409, 400)) and (not is_fatal) and (idx < len(multipliers) - 1):
+                time.sleep(0.30)
                 continue
             break
         except Exception as e:
-            return {"ok": False, "status": f"❌ API Error: {str(e)[:120]}", "position_id": None, "executed_lot": volume}
+            return {
+                "ok": False,
+                "status": f"❌ API Error: {str(e)[:120]}",
+                "position_id": None,
+                "executed_lot": volume,
+                "broker_entry": broker_entry,
+                "sl": sl_price,
+                "tp": tp_price
+            }
 
     return {
         "ok": False,
-        "status": f"❌ Reject ({last_code}): {last_err[:130]}",
+        "status": f"❌ Reject ({last_code}) [Tried: {tried_vols[-1]:.2f}L]: {last_err[:115]}",
         "position_id": None,
-        "executed_lot": volume
+        "executed_lot": volume,
+        "broker_entry": broker_entry,
+        "sl": sl_price,
+        "tp": tp_price
     }
 
 def mt_move_sl_to_breakeven(position_id, entry_price, dec=2):
@@ -1726,7 +1938,7 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
     }, f"✅ EXECUTED {setup_source} {direction}"
 
 # =====================================================================
-# 10. MASTER CHART
+# 10. MASTER CHART (UNCHANGED)
 # =====================================================================
 def generate_master_chart(snap, signal=None):
     try:
@@ -1936,7 +2148,7 @@ def format_analysis_caption(snap, section="ALL"):
         f"• <b>AMT:</b> {esc(amt['state_label'])} | VWAP: <code>{fmt(amt['vwap'], dec)}</code>\n"
         f"• <b>Drivers:</b> {esc(drv)}\n"
         f"• <b>Options ({esc(opt['source'])}):</b> {opt_s}\n\n"
-        f"🤖 <b>Match-Trader Auto:</b> {mt_st} | Auto Margin-Fit · Unlimited Setups (London + NY Only)"
+        f"🤖 <b>Match-Trader Auto:</b> {mt_st} | Universal Margin-Fit · Unlimited Setups (London + NY Only)"
     )
 
     if section == "SMC":
@@ -2003,9 +2215,12 @@ def send_status():
     avail_risk = get_available_trade_risk()
     guard      = f"🟢 ACTIVE (Next Risk: ${avail_risk:,.0f})" if avail_risk > 0 else "🔴 DRAWDOWN LOCKED"
     acct       = mt_check_account()
+    xau_sp     = mt_resolve_symbol_spec("XAU/USD")
+    btc_sp     = mt_resolve_symbol_spec("BTC/USD")
     msg = (
         f"⚡ <b>COMPETITION AUTO-BOT STATUS (MATCH-TRADER v1)</b>\n\n"
         f"🤖 <b>Match-Trader API:</b> <b>{esc(acct['status'])}</b>\n"
+        f"🔧 <b>Broker Specs:</b> <code>{esc(xau_sp['symbol'])}</code> ({xau_sp['min_lot']}–{xau_sp['max_lot']}L) | <code>{esc(btc_sp['symbol'])}</code> ({btc_sp['min_lot']}–{btc_sp['max_lot']}L)\n"
         f"🚦 <b>Drawdown Guard:</b> <b>{guard}</b>\n"
         f"💰 <b>Tracker Balance:</b> <code>${bal:,.2f}</code>\n"
         f"📉 <b>Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> (Max Loss: -$5,000)\n"
@@ -2183,26 +2398,34 @@ def scan_markets():
             last_signal_candle[pair_key] = closed_ts
 
             exec_res = mt_open_market_order(
-                info["broker_symbol"],
+                pair_key,
                 sig["direction"],
                 sig["lot"],
                 sig["sl"],
                 sig["tp2"],
+                sig["sl_dist"],
+                sig["tp_dist"],
                 dec=info["decimals"],
-                min_lot=info["min_lot"],
                 comment=f"{sig['setup_source']} {sig['direction']}"
             )
 
-            # Adjust lot / risk / reward to match actual executed margin-fit volume
-            exec_lot = exec_res.get("executed_lot") or sig["lot"]
-            if exec_res["ok"] and abs(exec_lot - sig["lot"]) >= 0.01:
-                eff_sl       = sig["sl_dist"] + info["spread_cost"]
-                loss_per_lot = eff_sl * (100.0 if not info["is_crypto"] else 1.0)
-                sig["lot"]        = round(exec_lot, 2)
-                sig["risk_usd"]   = round(exec_lot * loss_per_lot, 2)
-                sig["reward_usd"] = round(sig["risk_usd"] * sig["actual_rr"], 2)
+            # Sync real broker entry / SL / TP & margin-fit lot size
+            if exec_res["ok"]:
+                if exec_res.get("broker_entry"):
+                    be_dist = round(sig["tp_dist"] * BE_TRIGGER_TP_PCT, info["decimals"])
+                    sig["entry"] = exec_res["broker_entry"]
+                    sig["sl"]    = exec_res["sl"]
+                    sig["tp2"]   = exec_res["tp"]
+                    sig["tp1"]   = round(sig["entry"] + be_dist, info["decimals"]) if sig["direction"] == "BUY" else round(sig["entry"] - be_dist, info["decimals"])
 
-            # Track in open_trades ONLY if genuinely executed (no ghost trades on reject)
+                exec_lot = exec_res.get("executed_lot") or sig["lot"]
+                if abs(exec_lot - sig["lot"]) >= 0.005:
+                    eff_sl       = sig["sl_dist"] + info["spread_cost"]
+                    loss_per_lot = eff_sl * (100.0 if not info["is_crypto"] else 1.0)
+                    sig["lot"]        = round(exec_lot, 2)
+                    sig["risk_usd"]   = round(exec_lot * loss_per_lot, 2)
+                    sig["reward_usd"] = round(sig["risk_usd"] * sig["actual_rr"], 2)
+
             if exec_res["ok"] or (not AUTO_TRADE_ENABLED):
                 trades_today += 1
                 open_trades.append({
@@ -2220,16 +2443,18 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res), buf)
 
 if __name__ == "__main__":
-    print("Starting Auto Margin-Fit Match-Trader Competition Bot...", flush=True)
+    print("Starting Universal Margin-Fit Match-Trader Competition Bot...", flush=True)
     flush_old_updates()
     acct_check = mt_check_account()
+    xau_sp     = mt_resolve_symbol_spec("XAU/USD")
+    btc_sp     = mt_resolve_symbol_spec("BTC/USD")
 
     send_tg_message(
-        "⚡ <b>COMPETITION AUTO-BOT ACTIVE (AUTO MARGIN-FIT ENABLED)</b>\n"
+        "⚡ <b>COMPETITION AUTO-BOT ACTIVE (BTC + GOLD UNIVERSAL FIT)</b>\n"
         f"• <b>Match-Trader Status:</b> {esc(acct_check['status'])}\n"
-        "• <b>Margin Protection:</b> Auto Lot Step-Down ON (409 Margin Reject Fixed · No Ghost Trades)\n"
+        f"• <b>Broker Specs:</b> <code>{esc(xau_sp['symbol'])}</code> ({xau_sp['min_lot']}–{xau_sp['max_lot']}L) | <code>{esc(btc_sp['symbol'])}</code> ({btc_sp['min_lot']}–{btc_sp['max_lot']}L)\n"
+        "• <b>BTC Fix Applied:</b> Universal 409/400 Lot Step-Down · 1.50L Crypto Cap · Live Broker Quote Sync\n"
         "• <b>Markets:</b> XAUUSD & BTCUSD (London + NY Only · Asia OFF)\n"
-        "• <b>Risk Guard:</b> Up to $2,000/Trade · Unlimited Setups · Daily -$5k / Overall -$10k\n"
         "• <b>Commands:</b> <code>/why</code>, <code>/gold</code>, <code>/btc</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/status</code>, <code>/reset</code>"
     )
 
