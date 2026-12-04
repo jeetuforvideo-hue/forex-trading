@@ -56,7 +56,7 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=10)
 
 # =====================================================================
-# 1. CONFIGURATION (COMPETITION LEADERBOARD ENGINE · BROKER-SYNCED)
+# 1. CONFIGURATION (COMPETITION LEADERBOARD ENGINE · CONTRACT-LOCKED)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
@@ -80,14 +80,14 @@ OVERALL_MAX_LOSS_USD = 10000.0
 OVERALL_HARD_LOCK    = 8200.0   # Stops trading at -$8,200 overall loss to keep -$10k safe
 
 # Asymmetric Competition Reward & 3-Stage Runner Trailing
-MIN_RR_RATIO         = 1.80     # Competition-grade minimum R:R
-TARGET_RR_RATIO      = 2.60     # Default asymmetric volatility runner target
-MAX_RR_CAP           = 4.00     # Allows massive session trend runners (3R-4R)
-TRAIL_BE_TRIGGER_R   = 1.00     # +1.0R -> Move SL to Entry + 0.08R (Risk-Free + comm covered)
+MIN_RR_RATIO         = 1.80
+TARGET_RR_RATIO      = 2.60
+MAX_RR_CAP           = 4.00
+TRAIL_BE_TRIGGER_R   = 1.00
 TRAIL_BE_LOCK_R      = 0.08
-TRAIL_MID_TRIGGER_R  = 1.80     # +1.8R -> Lock +0.85R profit
+TRAIL_MID_TRIGGER_R  = 1.80
 TRAIL_MID_LOCK_R     = 0.85
-TRAIL_RUN_TRIGGER_R  = 2.50     # +2.5R -> Trail behind 4-candle swing (min +1.50R locked)
+TRAIL_RUN_TRIGGER_R  = 2.50
 TRAIL_RUN_FLOOR_R    = 1.50
 
 JOURNAL_CSV_PATH     = "master_trading_journal.csv"
@@ -105,7 +105,7 @@ ASSETS = {
         "yf_symbol": "GC=F",
         "smt_pair_name": "Silver (SI=F)",
         "decimals": 2,
-        "contract_size": 100.0,
+        "contract_size": 100.0,      # HARD-LOCKED: 1.00 XAUUSD lot = $100 per $1.00 move
         "spread_cost": 0.35,
         "slip_cushion": 0.45,
         "comm_per_lot": 3.00,
@@ -114,9 +114,9 @@ ASSETS = {
         "min_sl_atr_mult": 1.45,
         "sl_atr_buf": 0.45,
         "min_tp_dist": 8.50,
-        "max_reachable_tp": 40.00,   # Supports full 1.8R - 4.0R Gold runners
+        "max_reachable_tp": 40.00,
         "min_lot": 0.01,
-        "max_lot": 7.00,
+        "max_lot": 3.80,             # Physical safety rail (never needs >3.6L under $1,920 cap)
         "is_crypto": False
     },
     "BTC/USD": {
@@ -132,7 +132,7 @@ ASSETS = {
         "yf_symbol": "BTC-USD",
         "smt_pair_name": "Ethereum (ETH)",
         "decimals": 2,
-        "contract_size": 1.0,
+        "contract_size": 1.0,        # HARD-LOCKED: 1.00 BTCUSD lot = $1 per $1.00 move
         "spread_cost": 25.00,
         "slip_cushion": 35.00,
         "comm_per_lot": 3.00,
@@ -141,9 +141,9 @@ ASSETS = {
         "min_sl_atr_mult": 2.30,
         "sl_atr_buf": 0.55,
         "min_tp_dist": 700.00,
-        "max_reachable_tp": 3600.00, # Supports full 1.8R - 4.0R BTC runners
+        "max_reachable_tp": 3600.00,
         "min_lot": 0.01,
-        "max_lot": 3.50,
+        "max_lot": 3.00,             # Physical safety rail for 1:2 crypto leverage
         "is_crypto": True
     }
 }
@@ -176,7 +176,7 @@ _ist_init            = datetime.now(timezone.utc) + timedelta(hours=5, minutes=3
 current_day_ist      = _ist_init.date()
 
 # =====================================================================
-# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (CACHED ROUTES + REAL SYNC)
+# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (HARD-LOCKED CONTRACT SIZE)
 # =====================================================================
 def _is_mt_token_ready():
     return bool(MATCH_TRADER_TOKEN and MATCH_TRADER_TOKEN != "YOUR_MATCH_TRADER_TOKEN")
@@ -234,6 +234,11 @@ def mt_fetch_all_symbols(force=False):
     return mt_symbol_cache["items"]
 
 def mt_resolve_symbol_spec(pair_key):
+    """
+    Resolves exact broker symbol & volume steps from /v1/symbols,
+    but NEVER allows broker metadata to overwrite our locked USD contract_size!
+    (Fixes the Match-Trader lotSize=1 bug that caused 7.00 lot on XAUUSD.)
+    """
     info = ASSETS[pair_key]
     fallback = {
         "symbol": info["broker_symbol"],
@@ -276,9 +281,6 @@ def mt_resolve_symbol_spec(pair_key):
     vmax_broker = float(chosen.get("volumeMax") or chosen.get("maxVolume") or chosen.get("maxOrderVolume") or info["max_lot"])
     vstep       = float(chosen.get("volumeStep") or chosen.get("stepVolume") or chosen.get("volumeIncrement") or 0.01)
     digits      = int(chosen.get("pricePrecision") or chosen.get("digits") or info["decimals"])
-    c_size      = float(chosen.get("contractSize") or chosen.get("lotSize") or info["contract_size"])
-    if c_size <= 0:
-        c_size = info["contract_size"]
 
     return {
         "symbol": sym_name,
@@ -286,7 +288,7 @@ def mt_resolve_symbol_spec(pair_key):
         "max_lot": min(vmax_broker, info["max_lot"]),
         "step": max(vstep, 0.01),
         "digits": digits,
-        "contract_size": c_size,
+        "contract_size": info["contract_size"],  # ALWAYS LOCKED (100.0 for Gold, 1.0 for BTC)
         "matched": True
     }
 
@@ -334,7 +336,6 @@ def _extract_quote_from_payload(raw, target_norm):
     return None
 
 def mt_get_live_quote(broker_symbol, fallback_spread=0.35):
-    """Cached winning route discovery for fast, low-latency broker Bid/Ask."""
     if not _is_mt_token_ready():
         return None
 
@@ -369,7 +370,6 @@ def mt_get_live_quote(broker_symbol, fallback_spread=0.35):
         except Exception:
             continue
 
-    # Last fallback: latest 1M candle close from Match-Trader
     df_c = mt_fetch_candles(broker_symbol, interval="M1", days_back=1, min_bars=1)
     if df_c is not None and not df_c.empty:
         mid = float(df_c["Close"].iloc[-1])
@@ -414,7 +414,6 @@ def _parse_mt_candles_payload(raw, min_bars=40):
     return sanitize_df(df, min_bars=min_bars)
 
 def mt_fetch_candles(broker_symbol, interval="M5", days_back=5, min_bars=180):
-    """Fetches broker-native candles directly from Match-Trader /v1/candles (Zero Basis Shift)."""
     if not _is_mt_token_ready():
         return None
     now_u  = utc_now()
@@ -471,7 +470,6 @@ def mt_get_open_positions():
     return None
 
 def mt_get_closed_positions_today():
-    """Fetches real closed positions from Match-Trader history for accurate daily PnL across restarts."""
     if not _is_mt_token_ready():
         return None
     now_i     = ist_now()
@@ -613,7 +611,6 @@ def mt_modify_sl(position_id, new_sl_price, dec=2):
         return {"ok": False, "status": f"⚠️ SL Update Error: {str(e)[:100]}"}
 
 def mt_emergency_close_position(position_id):
-    """Emergency close if massive slippage breaks risk cap AND PATCH SL is rejected."""
     if not AUTO_TRADE_ENABLED or not _is_mt_token_ready() or not position_id:
         return False
     attempts = [
@@ -637,13 +634,11 @@ def mt_emergency_close_position(position_id):
 
 def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, risk_budget_usd, dec=2, comment="MasterBot"):
     """
-    HARD-LOCKED BROKER EXECUTION:
-    1. Live Match-Trader Bid/Ask verification (no blind TradingView fills).
-    2. Anti-Chase Guard: skips if broker price already slipped > 35% of SL distance against us.
-    3. Floor lot strictly <= min(risk_budget_usd, $1,920) including live spread + slip cushion + comm.
-    4. Universal 409/400 Auto Margin Step-Down.
-    5. Post-Fill Audit: reads real openPrice; if risk > cap + $55 -> PATCH SL tighter;
-       if PATCH fails and risk > max(cap*1.25, $2,100) -> Emergency Close + Telegram Alert.
+    HARD-LOCKED BROKER EXECUTION WITH DOUBLE RISK SANITY CHECK:
+    - Uses locked info['contract_size'] (100.0 Gold, 1.0 BTC) — impossible to misread as 1.
+    - Floors exact lot strictly <= min(risk_budget_usd, $1,920).
+    - Pre-send dollar-risk assertion guarantees no oversized order is ever transmitted.
+    - Post-fill audit caps slippage risk via PATCH SL or Emergency Close.
     """
     info = ASSETS[pair_key]
     if not AUTO_TRADE_ENABLED:
@@ -654,12 +649,12 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     spec          = mt_resolve_symbol_spec(pair_key)
     broker_symbol = spec["symbol"]
     vmin          = spec["min_lot"]
-    vmax          = spec["max_lot"]
+    vmax          = min(spec["max_lot"], info["max_lot"])
     vstep         = spec["step"]
     p_dec         = spec["digits"]
-    c_size        = spec["contract_size"]
-    comm_per_lot  = info["comm_per_lot"]
-    slip_cushion  = info["slip_cushion"]
+    c_size        = float(info["contract_size"])   # HARD-LOCKED (100.0 for Gold, 1.0 for BTC)
+    comm_per_lot  = float(info["comm_per_lot"])
+    slip_cushion  = float(info["slip_cushion"])
 
     live_q = mt_get_live_quote(broker_symbol, fallback_spread=info["spread_cost"])
     if not live_q:
@@ -672,7 +667,6 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     broker_entry = round(live_q["ask"] if direction.upper() == "BUY" else live_q["bid"], p_dec)
     live_spread  = max(float(live_q.get("spread", 0.0)), info["spread_cost"])
 
-    # Pre-Order Adverse Slippage Check (don't chase runaway NY-open spikes)
     adverse_move = (broker_entry - signal_entry) if direction.upper() == "BUY" else (signal_entry - broker_entry)
     if adverse_move > (sl_dist * 0.35):
         return {
@@ -701,7 +695,7 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
         }
 
     post_fill_cap = min(hard_cap_usd + 55.0, 1975.0)
-    while start_vol > vmin and ((start_vol * ((true_sl_dist + live_spread) * c_size + comm_per_lot)) > post_fill_cap):
+    while start_vol > vmin and ((start_vol * ((true_sl_dist + live_spread) * c_size + comm_per_lot)) > hard_cap_usd):
         next_v = mt_floor_volume(start_vol - vstep, vmin, vmax, vstep)
         if next_v is None or next_v >= start_vol:
             break
@@ -719,6 +713,17 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
         try_vol  = mt_floor_volume(target_v, vmin, vmax, vstep)
         if try_vol is None or try_vol in tried_vols:
             continue
+
+        # FINAL HARD DOLLAR-RISK ASSERTION BEFORE SENDING ORDER
+        pre_send_risk = (true_sl_dist * try_vol * c_size) + (try_vol * comm_per_lot)
+        if pre_send_risk > min(hard_cap_usd + 25.0, 1960.0):
+            print(f"RISK LOCK ABORT ({broker_symbol}): {try_vol}L * {true_sl_dist} * {c_size} = ${pre_send_risk:,.2f} > ${hard_cap_usd:,.2f}", flush=True)
+            return {
+                "ok": False,
+                "status": f"❌ Risk Lock Abort: Calculated ${pre_send_risk:,.0f} > Cap ${hard_cap_usd:,.0f}",
+                "position_id": None, "executed_lot": None, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "real_risk": None
+            }
+
         tried_vols.append(try_vol)
 
         payload = {
@@ -880,10 +885,6 @@ def _match_pair_key_from_broker_sym(sym_str):
     return None
 
 def sync_broker_account_and_positions(startup=False):
-    """
-    Syncs real Equity, Balance, Daily PnL, and Open Positions directly from Match-Trader.
-    Fixes GitHub Actions restart memory-wipe & ghost/desynced trade bugs!
-    """
     global broker_equity, broker_balance, broker_free_margin, day_start_equity
     global total_pnl, daily_pnl, trades_today, losses_today, open_trades
 
@@ -909,11 +910,9 @@ def sync_broker_account_and_positions(startup=False):
         trades_today = max(trades_today, hist_today["count"])
         losses_today = max(losses_today, hist_today["losses"])
     else:
-        # Conservative fallback if history API doesn't return today's fills
         est_daily = round(broker_equity - day_start_equity, 2)
         daily_pnl = min(est_daily, total_pnl) if total_pnl < 0 else est_daily
 
-    # Reconcile real live positions from Match-Trader
     live_pos = mt_get_open_positions()
     if live_pos is None:
         return
@@ -926,7 +925,6 @@ def sync_broker_account_and_positions(startup=False):
         if pid:
             live_by_id[pid] = p
 
-    # 1. Remove any tracked open_trades that ALREADY closed on Match-Trader
     for tr in list(open_trades):
         pid = str(tr.get("mt_position_id") or "")
         if pid and pid not in live_by_id:
@@ -937,7 +935,6 @@ def sync_broker_account_and_positions(startup=False):
                 f"💰 <b>Live Equity:</b> <code>${broker_equity:,.2f}</code> | <b>Daily PnL:</b> <code>${daily_pnl:+,.2f}</code>"
             )
 
-    # 2. Import any active Match-Trader position that isn't in open_trades (e.g., after GitHub Actions shift restart)
     tracked_ids = {str(t.get("mt_position_id") or "") for t in open_trades}
     for pid, p in live_by_id.items():
         if pid in tracked_ids:
@@ -958,7 +955,7 @@ def sync_broker_account_and_positions(startup=False):
 
         sl_dist = abs(entry - sl_px) if sl_px > 0 else info["min_sl_dist"]
         tp_dist = abs(tp_px - entry) if tp_px > 0 else round(sl_dist * TARGET_RR_RATIO, dec)
-        c_size  = mt_resolve_symbol_spec(pk)["contract_size"]
+        c_size  = float(info["contract_size"])   # HARD-LOCKED
         risk_u  = round((sl_dist * vol * c_size) + (vol * info["comm_per_lot"]), 2)
         be_already = (dir_s == "BUY" and sl_px >= entry) or (dir_s == "SELL" and sl_px > 0 and sl_px <= entry)
 
@@ -983,7 +980,7 @@ def sync_broker_account_and_positions(startup=False):
             "trail_stage": 1 if be_already else 0,
             "be_locked": be_already
         })
-        print(f"Synced Live Broker Position: {pk} {dir_s} {vol}L @ {entry} (ID: {pid})", flush=True)
+        print(f"Synced Live Broker Position: {pk} {dir_s} {vol}L @ {entry} (ID: {pid}, Risk: ${risk_u:,.2f})", flush=True)
 
     save_local_state()
 
@@ -1023,9 +1020,7 @@ def is_gold_market_open():
 def get_ict_killzone_and_macro(is_crypto=False):
     now_utc = utc_now()
     ny_dt   = to_ny(now_utc)
-    lon_dt  = to_london(now_utc)
     ny_hr   = ny_dt.hour + ny_dt.minute / 60.0
-    lon_hr  = lon_dt.hour + lon_dt.minute / 60.0
     ny_min  = ny_dt.minute
 
     if (not is_crypto) and (not is_gold_market_open()):
@@ -1235,12 +1230,6 @@ def fetch_crypto_5m_ohlc(cb_product="BTC-USD", binance_sym="BTCUSDT", limit=450)
     return None
 
 def get_synced_ohlc(pair_key):
-    """
-    ZERO BASIS-SHIFT BUG DESIGN:
-    1. Tries Match-Trader native /v1/candles first (exact broker history).
-    2. If fallback feed is used, anchors basis ONCE when caching that 5M bucket.
-    3. On every 15s live tick, updates ONLY the active live 5M bar — NEVER shifts historical bars!
-    """
     info      = ASSETS[pair_key]
     now       = utc_now()
     bucket_5m = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
@@ -1255,23 +1244,21 @@ def get_synced_ohlc(pair_key):
     if cached and cached["bucket_5m"] == bucket_5m and (time.time() - cached["ts"]) < 290:
         df_5m = cached["df_5m"].copy()
     else:
-        # Priority 1: Native Match-Trader broker candles
         df_mt = mt_fetch_candles(spec["symbol"], interval="M5", days_back=5, min_bars=180)
         if df_mt is not None:
             df_5m    = df_mt.tail(450).copy()
             feed_src = "MT_NATIVE"
         else:
-            # Priority 2: Fallback feed, anchored ONCE to Match-Trader quote at fetch time
             if info["is_crypto"]:
                 df_5m    = fetch_crypto_5m_ohlc("BTC-USD", "BTCUSDT", 450)
                 feed_src = "CRYPTO_ANCHORED"
             else:
-                df_5m = fetch_twelvedata_5m("XAU/USD", 450)
+                df_5m    = fetch_twelvedata_5m("XAU/USD", 450)
                 feed_src = "TWELVEDATA_ANCHORED"
                 if df_5m is None:
                     try:
-                        raw   = yf.Ticker(info["yf_symbol"]).history(period="5d", interval="5m", auto_adjust=False)
-                        df_5m = sanitize_df(raw)
+                        raw      = yf.Ticker(info["yf_symbol"]).history(period="5d", interval="5m", auto_adjust=False)
+                        df_5m    = sanitize_df(raw)
                         feed_src = "YF_ANCHORED"
                     except Exception:
                         df_5m = None
@@ -1293,7 +1280,6 @@ def get_synced_ohlc(pair_key):
     mt_quote = mt_future.result()
     spot     = mt_quote["mid"] if (mt_quote and mt_quote["mid"] > 0) else float(df_5m["Close"].iloc[-1])
 
-    # Update ONLY the live current 5M bar — historical levels stay rock-solid!
     ts = pd.Timestamp(bucket_5m)
     if ts in df_5m.index:
         df_5m.loc[ts, "High"]  = max(float(df_5m.loc[ts, "High"]), spot)
@@ -1308,7 +1294,6 @@ def get_synced_ohlc(pair_key):
         )
         df_5m = pd.concat([df_5m, row]).sort_index()
 
-    # Persist updated active bar high/low in cache so intra-bar wicks aren't lost
     if pair_key in ohlc_cache:
         ohlc_cache[pair_key]["df_5m"] = df_5m.copy()
 
@@ -1511,7 +1496,7 @@ def fetch_live_smt_divergence(pair_key, df_5m):
         return cached["data"]
 
     info = ASSETS[pair_key]
-    corr_df, inverse_corr, corr_label = None, False, info["smt_pair_name"]
+    corr_df, corr_label = None, info["smt_pair_name"]
     if info["is_crypto"]:
         corr_df = fetch_crypto_5m_ohlc("ETH-USD", "ETHUSDT", 120)
     else:
@@ -1719,7 +1704,6 @@ def compute_amt_value_area(df_5m, decimals=2):
     return {"vwap": vwap, "vah": vah, "poc": poc, "val": val, "state": st, "state_label": sl}
 
 def refresh_optional_context_bg(pair_key, spot, df_5m):
-    """Non-blocking background refresh so slow free APIs NEVER delay trade execution."""
     now_ts = time.time()
     if ASSETS[pair_key]["is_crypto"]:
         if (now_ts - btc_micro_cache["ts"]) < 90:
@@ -1769,13 +1753,6 @@ def refresh_optional_context_bg(pair_key, spot, df_5m):
 # 8. COMPETITION DYNAMIC RISK + ASYMMETRIC RUNNER PLANNER
 # =====================================================================
 def get_dynamic_competition_risk():
-    """
-    Competition Drawdown-Safe + House-Money Compounding Risk Engine:
-    - Hard-locks at -$3,800 Daily or -$8,200 Overall (never blows -$5k / -$10k).
-    - Defense mode ($800) if down <= -$2,000 today.
-    - Base mode ($1,250) near starting capital.
-    - Compounding modes ($1,600 -> $1,920) ONLY when playing with earned profit cushion!
-    """
     if daily_pnl <= -DAILY_HARD_LOCK_USD or total_pnl <= -OVERALL_HARD_LOCK:
         return 0.0, "🔴 DRAWDOWN LOCKED"
 
@@ -1804,20 +1781,18 @@ def calc_lot_size_strict(pair_key, sl_dist, risk_budget_usd):
         return None, 0.0
 
     spec         = mt_resolve_symbol_spec(pair_key)
+    c_size       = float(info["contract_size"])   # HARD-LOCKED (100.0 Gold, 1.0 BTC)
+    vmax         = min(spec["max_lot"], info["max_lot"])
     hard_cap_usd = min(float(risk_budget_usd), HARD_MAX_RISK_USD)
-    loss_per_lot = ((sl_dist + info["spread_cost"] + info["slip_cushion"]) * spec["contract_size"]) + info["comm_per_lot"]
-    lot          = mt_floor_volume(hard_cap_usd / max(loss_per_lot, 1e-9), spec["min_lot"], spec["max_lot"], spec["step"])
+    loss_per_lot = ((sl_dist + info["spread_cost"] + info["slip_cushion"]) * c_size) + info["comm_per_lot"]
+    lot          = mt_floor_volume(hard_cap_usd / max(loss_per_lot, 1e-9), spec["min_lot"], vmax, spec["step"])
     if lot is None:
         return None, 0.0
 
-    est_risk = round((lot * (sl_dist + info["spread_cost"]) * spec["contract_size"]) + (lot * info["comm_per_lot"]), 2)
+    est_risk = round((lot * (sl_dist + info["spread_cost"]) * c_size) + (lot * info["comm_per_lot"]), 2)
     return lot, est_risk
 
 def build_competition_trade_plan(snap, direction, entry, risk_budget_usd):
-    """
-    ASYMMETRIC RUNNER PLANNER (1:1.80 to 1:4.00 RR):
-    Safe structural SL + liquidity-targeted asymmetric TP so big moves compound leaderboard rank.
-    """
     info   = snap["info"]
     dec    = info["decimals"]
     atr_5m = snap["atr_5m"]
@@ -1906,7 +1881,6 @@ def build_competition_trade_plan(snap, direction, entry, risk_budget_usd):
             last_reject_msg = f"SL ({fmt(cand_sl_dist, dec)}) ke liye 1.8R TP reach cap se bahar hai"
             continue
 
-        # Block if major opposing OB sits before +1.25R (so at least BE/profit lock room is clear)
         wall_block = None
         for w_name, w_lvl in major_walls:
             if w_lvl is None:
@@ -1931,7 +1905,6 @@ def build_competition_trade_plan(snap, direction, entry, risk_budget_usd):
         selected_sl_dist   = cand_sl_dist
         selected_sl_reason = cand_sl_reason
         if valid_targets:
-            # Pick best liquidity target closest to 2.5R-3.0R for competition upside
             ideal_dist = cand_sl_dist * TARGET_RR_RATIO
             valid_targets.sort(key=lambda x: abs(x[0] - ideal_dist))
             selected_tp_dist, selected_tp_price, selected_tp_reason = valid_targets[0]
@@ -1952,7 +1925,7 @@ def build_competition_trade_plan(snap, direction, entry, risk_budget_usd):
     if lot is None:
         return None, f"Risk-capped lot limits ke bahar (SL {fmt(selected_sl_dist, dec)} pts)"
 
-    reward_usd = round(risk_usd * actual_rr, 2)
+    reward_usd = round(selected_tp_dist * lot * float(info["contract_size"]), 2)
     return {
         "sl": sl_price,
         "initial_sl_dist": selected_sl_dist,
@@ -2165,7 +2138,6 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 # 9. REAL WALK-FORWARD HISTORICAL BACKTEST SIMULATOR (5M DATA)
 # =====================================================================
 def run_walkforward_backtest(pair_key):
-    """Genuine no-lookahead walk-forward simulation on last ~350 5M bars using 3-stage trailing."""
     df_5m, _, df_1h, _, feed_src = get_synced_ohlc(pair_key)
     if df_5m is None or len(df_5m) < 120:
         return None
@@ -2193,8 +2165,6 @@ def run_walkforward_backtest(pair_key):
 
         trend_up = cl > float(c["EMA20"]) and float(c["EMA20"]) > float(c["EMA50"])
         trend_dn = cl < float(c["EMA20"]) and float(c["EMA20"]) < float(c["EMA50"])
-
-        # FVG or Swing Break confirmation on bar i (strictly past data)
         bull_fvg = float(df["Low"].iloc[i]) > float(df["High"].iloc[i - 2]) + atr * 0.16
         bear_fvg = float(df["High"].iloc[i]) < float(df["Low"].iloc[i - 2]) - atr * 0.16
         bos_up   = cl > float(df["High"].iloc[i - 12:i - 2].max())
@@ -2382,7 +2352,6 @@ def _zone_txt(z, dec):
 def format_signal_caption(snap, sig, exec_res, risk_mode):
     info  = snap["info"]
     dec   = info["decimals"]
-    smc   = snap["smc"]
     ict   = snap["ict"]
     checklist = "\n".join([f"✅ {esc(r)}" for r in sig["reasons"]])
 
@@ -2478,12 +2447,13 @@ def send_status():
     btc_q  = mt_get_live_quote(btc_sp["symbol"], ASSETS["BTC/USD"]["spread_cost"])
     xau_qt = f"{xau_q['bid']:,.2f}/{xau_q['ask']:,.2f} ({xau_q['source']})" if xau_q else "❌ N/A"
     btc_qt = f"{btc_q['bid']:,.2f}/{btc_q['ask']:,.2f} ({btc_q['source']})" if btc_q else "❌ N/A"
-    open_s = ", ".join([f"{t['mt5_name']} {t['direction']} {t['lot']}L (Stage {t.get('trail_stage', 0)})" for t in open_trades]) or "None"
+    open_s = ", ".join([f"{t['mt5_name']} {t['direction']} {t['lot']}L (Risk ${t.get('risk_usd', 0):,.0f})" for t in open_trades]) or "None"
 
     msg = (
-        f"⚡ <b>COMPETITION RUNNER BOT STATUS (BROKER-SYNCED)</b>\n\n"
+        f"⚡ <b>COMPETITION RUNNER BOT STATUS (CONTRACT-LOCKED)</b>\n\n"
         f"🤖 <b>Match-Trader:</b> <b>{esc(acct['status'])}</b>\n"
         f"📡 <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
+        f"🔒 <b>Locked Multipliers:</b> XAU <code>$100/pt</code> (Max 3.8L) | BTC <code>$1/pt</code> (Max 3.0L)\n"
         f"🛡️ <b>Risk Engine:</b> <b>{esc(r_mode)}</b> (Next Cap: <code>${avail_risk:,.0f}</code>)\n"
         f"💰 <b>Real Equity:</b> <code>${broker_equity:,.2f}</code> (Overall: <code>${total_pnl:+,.2f}</code> / -$10,000)\n"
         f"📉 <b>Real Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> / -$5,000 (Hard Lock: -$3,800)\n"
@@ -2506,7 +2476,7 @@ def flush_old_updates():
         pass
 
 def check_commands():
-    global last_update_id, trades_today, losses_today, daily_pnl, open_trades, closed_trades
+    global last_update_id, trades_today, losses_today, open_trades, closed_trades
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
         return
     try:
@@ -2565,7 +2535,6 @@ def manage_open_trades(pair_key, df_5m, spot, dec):
         new_stage = stage
         stage_lbl = ""
 
-        # Stage 3 (+2.5R+): Trail behind 4-candle 5M swing with minimum +1.50R floor
         if cur_r >= TRAIL_RUN_TRIGGER_R:
             if tr["direction"] == "BUY":
                 sw_sl    = float(df_5m.iloc[-5:-1]["Low"].min())
@@ -2580,13 +2549,11 @@ def manage_open_trades(pair_key, df_5m, spot, dec):
                 if (cur_sl == 0 or cand_sl < cur_sl - (init_r * 0.12)) and cand_sl > spot:
                     new_sl, new_stage, stage_lbl = cand_sl, 3, "🚀 STAGE 3 RUNNER TRAIL"
 
-        # Stage 2 (+1.8R): Lock +0.85R profit on Match-Trader
         elif cur_r >= TRAIL_MID_TRIGGER_R and stage < 2:
             cand_sl = round(ent + init_r * TRAIL_MID_LOCK_R, dec) if tr["direction"] == "BUY" else round(ent - init_r * TRAIL_MID_LOCK_R, dec)
             if (tr["direction"] == "BUY" and cand_sl > cur_sl) or (tr["direction"] == "SELL" and (cur_sl == 0 or cand_sl < cur_sl)):
                 new_sl, new_stage, stage_lbl = cand_sl, 2, "💰 STAGE 2 PROFIT LOCK (+0.85R)"
 
-        # Stage 1 (+1.0R): Move SL to Breakeven (+0.08R covers commission)
         elif cur_r >= TRAIL_BE_TRIGGER_R and stage < 1:
             cand_sl = round(ent + init_r * TRAIL_BE_LOCK_R, dec) if tr["direction"] == "BUY" else round(ent - init_r * TRAIL_BE_LOCK_R, dec)
             if (tr["direction"] == "BUY" and cand_sl > cur_sl) or (tr["direction"] == "SELL" and (cur_sl == 0 or cand_sl < cur_sl)):
@@ -2616,7 +2583,6 @@ def scan_markets():
         losses_today     = 0
         day_start_equity = broker_balance
 
-    # Always sync real Match-Trader Equity, Daily PnL & Open Positions before scanning
     sync_broker_account_and_positions()
 
     for pair_key, info in ASSETS.items():
@@ -2637,7 +2603,6 @@ def scan_markets():
             last_skip_reason[pair_key] = f"Risk Guard Locked ({risk_mode})"
             continue
 
-        # Prevent simultaneous correlated loss when daily PnL is negative
         if daily_pnl < 0 and any(not t.get("be_locked") for t in open_trades):
             last_skip_reason[pair_key] = "Defense Guard: 1 active risk trade limit while Daily PnL < $0"
             continue
@@ -2684,7 +2649,7 @@ def scan_markets():
                     sig["lot"] = round(float(exec_res["executed_lot"]), 2)
                 if exec_res.get("real_risk") is not None:
                     sig["risk_usd"]   = float(exec_res["real_risk"])
-                    sig["reward_usd"] = round(sig["tp_dist"] * sig["lot"] * mt_resolve_symbol_spec(pair_key)["contract_size"], 2)
+                    sig["reward_usd"] = round(sig["tp_dist"] * sig["lot"] * float(info["contract_size"]), 2)
 
                 trades_today += 1
                 open_trades.append({
@@ -2705,7 +2670,7 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res, risk_mode), buf)
 
 if __name__ == "__main__":
-    print("Starting Broker-Synced Competition Runner Bot...", flush=True)
+    print("Starting Contract-Locked Competition Runner Bot...", flush=True)
     flush_old_updates()
     load_local_state()
     sync_broker_account_and_positions(startup=True)
@@ -2720,14 +2685,12 @@ if __name__ == "__main__":
     avail_r, r_mode = get_dynamic_competition_risk()
 
     send_tg_message(
-        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (ALL CORE BUGS FIXED)</b>\n"
+        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (XAU $100/PT LOT BUG FIXED)</b>\n"
         f"• <b>Match-Trader:</b> {esc(acct_check['status'])}\n"
         f"• <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
-        f"• <b>Synced Open Positions:</b> {len(open_trades)} | <b>Real Daily PnL:</b> <code>${daily_pnl:+,.2f}</code>\n"
-        f"• <b>Dynamic Risk Mode:</b> {esc(r_mode)} (Next Cap: <code>${avail_r:,.0f}</code> · Hard Max &lt;= $2,000)\n"
-        "• <b>Runner Engine:</b> 1.8R–4.0R Asymmetric Targets · 3-Stage Auto-Trail (+1R BE ➔ +1.8R Lock ➔ Swing Trail)\n"
-        "• <b>Fixes Live:</b> Broker State Sync · Zero Basis-Shift Candles · Fast Cached Routes · Emergency Slip Close\n"
-        "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>, <code>/smc</code>, <code>/ict</code>"
+        "• <b>Locked Lot Math:</b> XAU <code>$100/pt</code> (Max 3.8L) | BTC <code>$1/pt</code> (Max 3.0L) + Pre-Send Hard Risk Lock\n"
+        f"• <b>Synced Open:</b> {len(open_trades)} | <b>Real Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> | <b>Risk Mode:</b> {esc(r_mode)}\n"
+        "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>"
     )
 
     start_ts  = time.time()
