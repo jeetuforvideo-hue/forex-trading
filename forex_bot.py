@@ -56,7 +56,7 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=10)
 
 # =====================================================================
-# 1. CONFIGURATION (COMPETITION LEADERBOARD ENGINE · CONTRACT-LOCKED)
+# 1. CONFIGURATION (COMPETITION RUNNER · AUTO SPLIT + REAL DAILY PNL)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
@@ -69,15 +69,17 @@ MATCH_TRADER_TOKEN    = os.getenv("MATCH_TRADER_TOKEN") or "YOUR_MATCH_TRADER_TO
 
 # Competition Drawdown & Dynamic House-Money Risk Rules
 STARTING_CAPITAL_USD = 100000.0
-BASE_RISK_USD        = 1250.0   # Safe base risk (survives 2-3 losses easily inside -$5k daily)
+BASE_RISK_USD        = 1250.0   # Safe base risk
 DEFENSE_RISK_USD     = 800.0    # Drops here if Daily PnL <= -$2,000
 BOOST_RISK_TIER1_USD = 1600.0   # Unlocks when Total PnL >= +$3,000 and Daily PnL >= $0
-BOOST_RISK_TIER2_USD = 1920.0   # Unlocks when Total PnL >= +$8,000 and Daily PnL >= $0 (Hard Cap <= $2k)
-HARD_MAX_RISK_USD    = 1920.0   # Never risks above $1,920 planned -> stays <= $2,000 incl. comm/slip
+BOOST_RISK_TIER2_USD = 1920.0   # Unlocks when Total PnL >= +$8,000 and Daily PnL >= $0
+HARD_MAX_RISK_USD    = 1920.0   # Safety cushion to stay <= $2,000 incl. comm/slip
 DAILY_STOP_LOSS_USD  = 5000.0
-DAILY_HARD_LOCK_USD  = 3800.0   # Stops trading at -$3,800 daily loss to keep -$5k safe
+DAILY_HARD_LOCK_USD  = 3800.0   # Stops trading at -$3,800 daily loss
 OVERALL_MAX_LOSS_USD = 10000.0
-OVERALL_HARD_LOCK    = 8200.0   # Stops trading at -$8,200 overall loss to keep -$10k safe
+OVERALL_HARD_LOCK    = 8200.0   # Stops trading at -$8,200 overall loss
+MAX_SPLIT_TICKETS    = 3        # Initial fill + up to 2 top-up tickets if per-ticket cap hit
+FREE_MARGIN_BUF_PCT  = 0.18     # Always keep at least 18% of equity free after top-ups
 
 # Asymmetric Competition Reward & 3-Stage Runner Trailing
 MIN_RR_RATIO         = 1.80
@@ -116,7 +118,7 @@ ASSETS = {
         "min_tp_dist": 8.50,
         "max_reachable_tp": 40.00,
         "min_lot": 0.01,
-        "max_lot": 3.80,             # Physical safety rail (never needs >3.6L under $1,920 cap)
+        "max_lot": 3.80,
         "is_crypto": False
     },
     "BTC/USD": {
@@ -143,7 +145,7 @@ ASSETS = {
         "min_tp_dist": 700.00,
         "max_reachable_tp": 3600.00,
         "min_lot": 0.01,
-        "max_lot": 3.00,             # Physical safety rail for 1:2 crypto leverage
+        "max_lot": 3.00,
         "is_crypto": True
     }
 }
@@ -152,7 +154,7 @@ ASSETS = {
 ohlc_cache           = {}
 smt_cache            = {}
 mt_symbol_cache      = {"ts": 0.0, "items": []}
-mt_route_cache       = {"quote_idx": None, "candle_idx": None}
+mt_route_cache       = {"quote_idx": None, "candle_idx": None, "closed_idx": None}
 macro_cache          = {"ts": 0.0, "data": {"tnx_chg": 0.0, "dxy_chg": 0.0, "jpy_chg": 0.0, "efp_basis": 0.0, "score": 0, "label": "⚪ Syncing"}}
 btc_micro_cache      = {"ts": 0.0, "data": {"cb_premium_usd": 0.0, "funding_pct": 0.0, "oi_change_pct": 0.0, "oi_matrix": "⚪ Syncing", "score": 0}}
 news_cache           = {"ts": 0.0, "events": []}
@@ -165,6 +167,7 @@ broker_equity        = STARTING_CAPITAL_USD
 broker_balance       = STARTING_CAPITAL_USD
 broker_free_margin   = STARTING_CAPITAL_USD
 day_start_equity     = STARTING_CAPITAL_USD
+daily_pnl_source     = "EST"
 trades_today         = 0
 losses_today         = 0
 daily_pnl            = 0.0
@@ -172,11 +175,10 @@ total_pnl            = 0.0
 open_trades          = []
 closed_trades        = []
 
-_ist_init            = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
-current_day_ist      = _ist_init.date()
+current_day_utc      = datetime.now(timezone.utc).date()
 
 # =====================================================================
-# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (HARD-LOCKED CONTRACT SIZE)
+# 2. MATCH-TRADER OFFICIAL REST API BRIDGE (AUTO SPLIT + MARGIN AUDIT)
 # =====================================================================
 def _is_mt_token_ready():
     return bool(MATCH_TRADER_TOKEN and MATCH_TRADER_TOKEN != "YOUR_MATCH_TRADER_TOKEN")
@@ -193,6 +195,21 @@ def _mt_headers(with_idempotency=False):
 
 def _norm_sym(s):
     return re.sub(r"[^A-Z0-9]", "", str(s or "").upper())
+
+def _extract_list_from_payload(raw, keys):
+    """Returns a list if recognized, or None if payload structure didn't match."""
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict):
+        for k in keys:
+            v = raw.get(k)
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                nested = _extract_list_from_payload(v, keys)
+                if nested is not None:
+                    return nested
+    return None
 
 def mt_floor_volume(vol, vmin=0.01, vmax=100.0, vstep=0.01):
     try:
@@ -223,9 +240,8 @@ def mt_fetch_all_symbols(force=False):
             timeout=6.0
         )
         if r.status_code == 200 and r.content:
-            raw = r.json()
-            items = raw if isinstance(raw, list) else (raw.get("symbols") or raw.get("data") or raw.get("items") or [])
-            if isinstance(items, list) and items:
+            items = _extract_list_from_payload(r.json(), ("symbols", "content", "data", "items", "result"))
+            if items:
                 mt_symbol_cache["items"] = items
                 mt_symbol_cache["ts"] = now_ts
                 return items
@@ -234,11 +250,6 @@ def mt_fetch_all_symbols(force=False):
     return mt_symbol_cache["items"]
 
 def mt_resolve_symbol_spec(pair_key):
-    """
-    Resolves exact broker symbol & volume steps from /v1/symbols,
-    but NEVER allows broker metadata to overwrite our locked USD contract_size!
-    (Fixes the Match-Trader lotSize=1 bug that caused 7.00 lot on XAUUSD.)
-    """
     info = ASSETS[pair_key]
     fallback = {
         "symbol": info["broker_symbol"],
@@ -288,7 +299,7 @@ def mt_resolve_symbol_spec(pair_key):
         "max_lot": min(vmax_broker, info["max_lot"]),
         "step": max(vstep, 0.01),
         "digits": digits,
-        "contract_size": info["contract_size"],  # ALWAYS LOCKED (100.0 for Gold, 1.0 for BTC)
+        "contract_size": info["contract_size"],  # ALWAYS LOCKED (100.0 Gold, 1.0 BTC)
         "matched": True
     }
 
@@ -317,7 +328,7 @@ def _extract_quote_from_payload(raw, target_norm):
                 q = _parse_obj(v)
                 if q:
                     return q
-        for key in ("quotes", "data", "items", "result", "prices"):
+        for key in ("quotes", "content", "data", "items", "result", "prices"):
             sub = raw.get(key)
             if sub is not None:
                 found = _extract_quote_from_payload(sub, target_norm)
@@ -378,8 +389,8 @@ def mt_get_live_quote(broker_symbol, fallback_spread=0.35):
     return None
 
 def _parse_mt_candles_payload(raw, min_bars=40):
-    arr = raw if isinstance(raw, list) else (raw.get("candles") or raw.get("data") or raw.get("items") or raw.get("bars") or [])
-    if not isinstance(arr, list) or len(arr) < min_bars:
+    arr = _extract_list_from_payload(raw, ("candles", "content", "data", "items", "bars", "result"))
+    if not arr or len(arr) < min_bars:
         return None
     rows = []
     for c in arr:
@@ -462,27 +473,42 @@ def mt_get_open_positions():
             timeout=4.5
         )
         if r.status_code == 200 and r.content:
-            raw = r.json()
-            items = raw if isinstance(raw, list) else (raw.get("positions") or raw.get("data") or raw.get("items") or [])
-            return items if isinstance(items, list) else []
+            items = _extract_list_from_payload(r.json(), ("positions", "content", "data", "items", "result"))
+            return items if items is not None else []
     except Exception:
         pass
     return None
 
 def mt_get_closed_positions_today():
+    """
+    Robust Match-Trader closed-positions reader using UTC day boundary (prop-firm standard).
+    Returns None if endpoint/schema isn't recognized (never falsely returns $0.00).
+    """
     if not _is_mt_token_ready():
         return None
-    now_i     = ist_now()
-    day_start = (now_i.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=5, minutes=30)).replace(tzinfo=timezone.utc)
+    now_u     = utc_now()
+    day_start = now_u.replace(hour=0, minute=0, second=0, microsecond=0)
     t_from    = day_start.strftime("%Y-%m-%dT%H:%M:%SZ")
-    t_to      = utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_to      = now_u.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    endpoints = [
+    routes = [
         (f"{MATCH_TRADER_BASE_URL}/v1/closed-positions", {"from": t_from, "to": t_to}),
-        (f"{MATCH_TRADER_BASE_URL}/v1/history/closed-positions", {"from": t_from, "to": t_to}),
+        (f"{MATCH_TRADER_BASE_URL}/v1/closed-positions", {"fromDate": t_from, "toDate": t_to}),
         (f"{MATCH_TRADER_BASE_URL}/v1/closed-positions", None),
+        (f"{MATCH_TRADER_BASE_URL}/v1/positions/closed", {"from": t_from, "to": t_to}),
+        (f"{MATCH_TRADER_BASE_URL}/v1/history/closed-positions", {"from": t_from, "to": t_to}),
+        (f"{MATCH_TRADER_BASE_URL}/v1/history/closed-positions", None),
     ]
-    for url, params in endpoints:
+
+    order = list(range(len(routes)))
+    if mt_route_cache["closed_idx"] is not None:
+        ci = mt_route_cache["closed_idx"]
+        order = [ci] + [i for i in order if i != ci]
+
+    list_keys = ("closedPositions", "positions", "content", "operations", "trades", "history", "data", "items", "records", "result")
+
+    for idx in order:
+        url, params = routes[idx]
         try:
             r = HTTP_SESSION.get(
                 url,
@@ -493,32 +519,46 @@ def mt_get_closed_positions_today():
             if r.status_code != 200 or not r.content:
                 continue
             raw = r.json()
-            items = raw if isinstance(raw, list) else (raw.get("closedPositions") or raw.get("positions") or raw.get("data") or raw.get("items") or [])
-            if not isinstance(items, list):
+            items = _extract_list_from_payload(raw, list_keys)
+            if items is None:
+                if isinstance(raw, dict):
+                    print(f"MT Closed-Pos Unrecognized Keys ({url}): {list(raw.keys())}", flush=True)
                 continue
 
-            today_pnl = 0.0
-            today_cnt = 0
+            mt_route_cache["closed_idx"] = idx
+            today_pnl    = 0.0
+            today_cnt    = 0
             today_losses = 0
+
             for p in items:
                 if not isinstance(p, dict):
                     continue
-                ct = p.get("closeTime") or p.get("closedAt") or p.get("time")
-                if ct:
+                ct = p.get("closeTime") or p.get("closedAt") or p.get("closeDate") or p.get("time") or p.get("updatedAt") or p.get("timestamp")
+                if ct is not None:
                     try:
-                        cdt = pd.to_datetime(ct, unit="ms" if isinstance(ct, (int, float)) and ct > 1e11 else None, utc=True)
+                        if isinstance(ct, (int, float)):
+                            cdt = pd.to_datetime(ct, unit="ms" if ct > 1e11 else "s", utc=True)
+                        else:
+                            cdt = pd.to_datetime(str(ct), utc=True)
                         if cdt < day_start:
                             continue
                     except Exception:
                         pass
-                prof = float(p.get("netProfit") if p.get("netProfit") is not None else (p.get("profit") or 0.0))
-                comm = float(p.get("commission") or 0.0) if p.get("netProfit") is None else 0.0
-                swap = float(p.get("swap") or 0.0) if p.get("netProfit") is None else 0.0
-                net  = prof + comm + swap
+
+                net_p = p.get("netProfit")
+                if net_p is not None:
+                    net = float(net_p)
+                else:
+                    prof = float(p.get("profit") or p.get("realizedProfit") or p.get("pnl") or 0.0)
+                    comm = float(p.get("commission") or 0.0)
+                    swap = float(p.get("swap") or 0.0)
+                    net  = prof + comm + swap
+
                 today_pnl += net
                 today_cnt += 1
                 if net < -50.0:
                     today_losses += 1
+
             return {"realized_pnl": round(today_pnl, 2), "count": today_cnt, "losses": today_losses}
         except Exception:
             continue
@@ -526,9 +566,9 @@ def mt_get_closed_positions_today():
 
 def mt_check_account():
     if not AUTO_TRADE_ENABLED:
-        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "equity": None, "balance": None, "free_margin": None, "access": "OFF"}
+        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "equity": None, "balance": None, "free_margin": None, "margin": None, "daily_native": None, "access": "OFF"}
     if not _is_mt_token_ready():
-        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Not Set", "equity": None, "balance": None, "free_margin": None, "access": "NO_TOKEN"}
+        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Not Set", "equity": None, "balance": None, "free_margin": None, "margin": None, "daily_native": None, "access": "NO_TOKEN"}
     try:
         r = HTTP_SESSION.get(
             f"{MATCH_TRADER_BASE_URL}/v1/account",
@@ -536,11 +576,13 @@ def mt_check_account():
             timeout=6.0
         )
         if r.status_code == 200:
-            data = r.json() if r.content else {}
+            data   = r.json() if r.content else {}
             access = data.get("accessRight") or "FULL"
             bal    = data.get("balance")
             eq     = data.get("equity")
             fm     = data.get("freeMargin") or data.get("marginFree") or data.get("availableMargin")
+            mgn    = data.get("margin") or data.get("usedMargin")
+            d_nat  = None
 
             try:
                 rs = HTTP_SESSION.get(
@@ -556,14 +598,20 @@ def mt_check_account():
                         fm  = (
                             sd.get("freeMargin")
                             if sd.get("freeMargin") is not None
-                            else (sd.get("marginFree") if sd.get("marginFree") is not None else fm)
+                            else (sd.get("marginFree") if sd.get("marginFree") is not None else (sd.get("availableMargin") if sd.get("availableMargin") is not None else fm))
                         )
+                        mgn = sd.get("margin") if sd.get("margin") is not None else (sd.get("usedMargin") if sd.get("usedMargin") is not None else mgn)
+                        for dk in ("dailyProfit", "dayProfit", "todayProfit", "dailyPnl", "realizedProfitToday"):
+                            if sd.get(dk) is not None:
+                                d_nat = float(sd.get(dk))
+                                break
             except Exception:
                 pass
 
             eq_f  = float(eq) if eq is not None else None
             bal_f = float(bal) if bal is not None else None
             fm_f  = float(fm) if fm is not None else None
+            mg_f  = float(mgn) if mgn is not None else None
 
             parts = [f"✅ CONNECTED ({access})"]
             if eq_f is not None:
@@ -573,14 +621,14 @@ def mt_check_account():
             if fm_f is not None:
                 parts.append(f"FreeMgn: ${fm_f:,.2f}")
 
-            return {"ok": True, "status": " | ".join(parts), "equity": eq_f, "balance": bal_f, "free_margin": fm_f, "access": access}
+            return {"ok": True, "status": " | ".join(parts), "equity": eq_f, "balance": bal_f, "free_margin": fm_f, "margin": mg_f, "daily_native": d_nat, "access": access}
         if r.status_code == 401:
-            return {"ok": False, "status": "❌ 401 Invalid/Expired Token", "equity": None, "balance": None, "free_margin": None, "access": "401"}
+            return {"ok": False, "status": "❌ 401 Invalid/Expired Token", "equity": None, "balance": None, "free_margin": None, "margin": None, "daily_native": None, "access": "401"}
         if r.status_code == 403:
-            return {"ok": False, "status": "⚠️ 403 Account Read Scope Missing", "equity": None, "balance": None, "free_margin": None, "access": "403"}
-        return {"ok": False, "status": f"⚠️ API Status {r.status_code}", "equity": None, "balance": None, "free_margin": None, "access": str(r.status_code)}
+            return {"ok": False, "status": "⚠️ 403 Account Read Scope Missing", "equity": None, "balance": None, "free_margin": None, "margin": None, "daily_native": None, "access": "403"}
+        return {"ok": False, "status": f"⚠️ API Status {r.status_code}", "equity": None, "balance": None, "free_margin": None, "margin": None, "daily_native": None, "access": str(r.status_code)}
     except Exception as e:
-        return {"ok": False, "status": f"⚠️ Connection Error: {str(e)[:80]}", "equity": None, "balance": None, "free_margin": None, "access": "ERR"}
+        return {"ok": False, "status": f"⚠️ Connection Error: {str(e)[:80]}", "equity": None, "balance": None, "free_margin": None, "margin": None, "daily_native": None, "access": "ERR"}
 
 def mt_modify_sl(position_id, new_sl_price, dec=2):
     if not AUTO_TRADE_ENABLED or not _is_mt_token_ready() or not position_id:
@@ -632,19 +680,125 @@ def mt_emergency_close_position(position_id):
             continue
     return False
 
+def _submit_single_mt_order(broker_symbol, direction, try_vol, final_sl, final_tp, p_dec, c_size, comm_per_lot, hard_cap_usd, post_fill_cap, broker_entry, comment):
+    """Submits one market order, audits actual fill price from Match-Trader, and caps slippage if needed."""
+    url = f"{MATCH_TRADER_BASE_URL}/v1/positions"
+    payload = {
+        "symbol": str(broker_symbol),
+        "side": direction.upper(),
+        "volume": try_vol,
+        "tpPrice": round(float(final_tp), p_dec),
+        "slPrice": round(float(final_sl), p_dec),
+        "comment": str(comment)[:32]
+    }
+    try:
+        r = HTTP_SESSION.post(url, json=payload, headers=_mt_headers(with_idempotency=True), timeout=10.0)
+    except Exception as e:
+        return {"ok": False, "code": 0, "err": str(e)[:120]}
+
+    if r.status_code in (200, 201):
+        pos_id    = None
+        real_fill = broker_entry
+        exec_vol  = try_vol
+        try:
+            data = r.json()
+            if isinstance(data, dict):
+                inner  = data.get("data") if isinstance(data.get("data"), dict) else data
+                pos_id = inner.get("id") or inner.get("positionId") or inner.get("orderId") or data.get("id")
+                op_val = inner.get("openPrice") or inner.get("entryPrice") or inner.get("price")
+                if op_val is not None and float(op_val) > 0:
+                    real_fill = round(float(op_val), p_dec)
+                vol_val = inner.get("volume")
+                if vol_val is not None and float(vol_val) > 0:
+                    exec_vol = float(vol_val)
+            elif isinstance(data, (str, int)):
+                pos_id = str(data)
+        except Exception:
+            txt = (r.text or "").strip().strip('"')
+            if txt and len(txt) < 80:
+                pos_id = txt
+
+        live_positions = mt_get_open_positions()
+        if live_positions:
+            matched_p = None
+            for p in live_positions:
+                if not isinstance(p, dict):
+                    continue
+                pid = str(p.get("id") or p.get("positionId") or "")
+                if pos_id and pid == str(pos_id):
+                    matched_p = p
+                    break
+            if matched_p is None:
+                tn = _norm_sym(broker_symbol)
+                same_sym = [p for p in live_positions if isinstance(p, dict) and _norm_sym(p.get("symbol") or "") == tn]
+                if same_sym:
+                    matched_p = same_sym[-1]
+            if matched_p:
+                pos_id = pos_id or matched_p.get("id") or matched_p.get("positionId")
+                op_v   = matched_p.get("openPrice") or matched_p.get("entryPrice")
+                if op_v is not None and float(op_v) > 0:
+                    real_fill = round(float(op_v), p_dec)
+                vv = matched_p.get("volume")
+                if vv is not None and float(vv) > 0:
+                    exec_vol = float(vv)
+
+        actual_sl_dist   = abs(real_fill - final_sl)
+        actual_fill_risk = round((actual_sl_dist * exec_vol * c_size) + (exec_vol * comm_per_lot), 2)
+        sl_cap_note      = ""
+
+        if actual_fill_risk > post_fill_cap and pos_id:
+            safe_dist = max(0.5, (hard_cap_usd - (exec_vol * comm_per_lot)) / max(exec_vol * c_size, 1e-9))
+            capped_sl = round(real_fill - safe_dist, p_dec) if direction.upper() == "BUY" else round(real_fill + safe_dist, p_dec)
+            mod_res   = mt_modify_sl(pos_id, capped_sl, p_dec)
+            if mod_res["ok"]:
+                final_sl         = capped_sl
+                actual_sl_dist   = abs(real_fill - final_sl)
+                actual_fill_risk = round((actual_sl_dist * exec_vol * c_size) + (exec_vol * comm_per_lot), 2)
+                sl_cap_note      = " [SL Auto-Capped]"
+            elif actual_fill_risk > max(hard_cap_usd * 1.25, 2100.0):
+                closed_ok = mt_emergency_close_position(pos_id)
+                if closed_ok:
+                    return {"ok": False, "code": 499, "err": f"Emergency Closed: Slip Risk ${actual_fill_risk:,.0f}"}
+                sl_cap_note = f" ⚠️ HIGH SLIP ${actual_fill_risk:,.0f}"
+
+        return {
+            "ok": True,
+            "code": r.status_code,
+            "position_id": pos_id,
+            "lot": exec_vol,
+            "entry": real_fill,
+            "sl": round(float(final_sl), p_dec),
+            "tp": round(float(final_tp), p_dec),
+            "risk_usd": actual_fill_risk,
+            "note": sl_cap_note
+        }
+
+    err_msg = (r.text or "")[:180]
+    try:
+        err_j = r.json()
+        if isinstance(err_j, dict):
+            err_msg = f"{err_j.get('title', '')} - {err_j.get('detail', err_j.get('type', ''))}".strip(" -")
+    except Exception:
+        pass
+    return {"ok": False, "code": r.status_code, "err": err_msg}
+
 def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, risk_budget_usd, dec=2, comment="MasterBot"):
     """
-    HARD-LOCKED BROKER EXECUTION WITH DOUBLE RISK SANITY CHECK:
-    - Uses locked info['contract_size'] (100.0 Gold, 1.0 BTC) — impossible to misread as 1.
-    - Floors exact lot strictly <= min(risk_budget_usd, $1,920).
-    - Pre-send dollar-risk assertion guarantees no oversized order is ever transmitted.
-    - Post-fill audit caps slippage risk via PATCH SL or Emergency Close.
+    HARD-LOCKED BROKER EXECUTION WITH FINER STEP-DOWN + MARGIN-AWARE AUTO SPLIT-ORDER:
+    1. Live Match-Trader Bid/Ask verification & anti-chase guard.
+    2. Exact floor lot for target risk cap (hard-locked contract_size: Gold=100, BTC=1).
+    3. Finer step-down ladder so BTC doesn't plunge unnecessarily far on rejects.
+    4. After Ticket 1 fills, reads live Free Margin to measure real margin/lot:
+       - If stepped down due to per-ticket cap (or partial margin room remains),
+         automatically sends up to 2 safe top-up tickets (keeping >= 18% equity free).
+       - Logs exact first rejection reason + measured margin usage for Telegram transparency.
     """
     info = ASSETS[pair_key]
+    empty_res = {"ok": False, "status": "", "tickets": [], "total_lot": 0.0, "total_risk": 0.0, "broker_entry": None, "sl": None, "tp": None, "exec_note": ""}
     if not AUTO_TRADE_ENABLED:
-        return {"ok": False, "status": "⏸️ Auto-Trade OFF (Signal Only)", "position_id": None, "executed_lot": None, "broker_entry": None, "sl": None, "tp": None, "real_risk": None}
+        return {**empty_res, "status": "⏸️ Auto-Trade OFF (Signal Only)"}
     if not _is_mt_token_ready():
-        return {"ok": False, "status": "⚠️ MATCH_TRADER_TOKEN Missing (Signal Only)", "position_id": None, "executed_lot": None, "broker_entry": None, "sl": None, "tp": None, "real_risk": None}
+        return {**empty_res, "status": "⚠️ MATCH_TRADER_TOKEN Missing (Signal Only)"}
 
     spec          = mt_resolve_symbol_spec(pair_key)
     broker_symbol = spec["symbol"]
@@ -652,28 +806,20 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     vmax          = min(spec["max_lot"], info["max_lot"])
     vstep         = spec["step"]
     p_dec         = spec["digits"]
-    c_size        = float(info["contract_size"])   # HARD-LOCKED (100.0 for Gold, 1.0 for BTC)
+    c_size        = float(info["contract_size"])
     comm_per_lot  = float(info["comm_per_lot"])
     slip_cushion  = float(info["slip_cushion"])
 
     live_q = mt_get_live_quote(broker_symbol, fallback_spread=info["spread_cost"])
     if not live_q:
-        return {
-            "ok": False,
-            "status": "❌ Blocked: Match-Trader Live Quote Unavailable (Blind Order Prevented)",
-            "position_id": None, "executed_lot": None, "broker_entry": None, "sl": None, "tp": None, "real_risk": None
-        }
+        return {**empty_res, "status": "❌ Blocked: Match-Trader Live Quote Unavailable"}
 
     broker_entry = round(live_q["ask"] if direction.upper() == "BUY" else live_q["bid"], p_dec)
     live_spread  = max(float(live_q.get("spread", 0.0)), info["spread_cost"])
 
     adverse_move = (broker_entry - signal_entry) if direction.upper() == "BUY" else (signal_entry - broker_entry)
     if adverse_move > (sl_dist * 0.35):
-        return {
-            "ok": False,
-            "status": f"❌ Blocked: Price Already Slipped {adverse_move:.2f} pts Against Entry",
-            "position_id": None, "executed_lot": None, "broker_entry": broker_entry, "sl": None, "tp": None, "real_risk": None
-        }
+        return {**empty_res, "broker_entry": broker_entry, "status": f"❌ Blocked: Price Already Slipped {adverse_move:.2f} pts Against Entry"}
 
     if direction.upper() == "BUY":
         final_sl = round(broker_entry - sl_dist, p_dec)
@@ -688,25 +834,30 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     start_vol    = mt_floor_volume(hard_cap_usd / max(loss_per_lot, 1e-9), vmin, vmax, vstep)
 
     if start_vol is None:
-        return {
-            "ok": False,
-            "status": f"❌ Blocked: Even min lot {vmin} risks > ${hard_cap_usd:,.0f}",
-            "position_id": None, "executed_lot": None, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "real_risk": None
-        }
+        return {**empty_res, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "status": f"❌ Blocked: Min lot {vmin} risks > ${hard_cap_usd:,.0f}"}
 
-    post_fill_cap = min(hard_cap_usd + 55.0, 1975.0)
     while start_vol > vmin and ((start_vol * ((true_sl_dist + live_spread) * c_size + comm_per_lot)) > hard_cap_usd):
         next_v = mt_floor_volume(start_vol - vstep, vmin, vmax, vstep)
         if next_v is None or next_v >= start_vol:
             break
         start_vol = next_v
 
-    url         = f"{MATCH_TRADER_BASE_URL}/v1/positions"
-    multipliers = [1.0, 0.72, 0.50, 0.34, 0.22, 0.14, 0.08, 0.0]
-    tried_vols  = []
-    last_err    = ""
-    last_code   = 0
-    fatal_kw    = ["market closed", "trading disabled", "not authorized", "forbidden", "symbol not found", "unknown symbol", "account disabled"]
+    # Snapshot free margin BEFORE Ticket 1 so we can measure real broker margin/lot
+    acct_pre  = mt_check_account()
+    fm_before = acct_pre.get("free_margin")
+    eq_pre    = acct_pre.get("equity") or broker_equity
+
+    # Finer step-down ladder so we stay close to the broker's real maximum lot
+    multipliers      = [1.0, 0.80, 0.64, 0.50, 0.40, 0.30, 0.22, 0.15, 0.08, 0.0]
+    tried_vols       = []
+    first_reject_msg = ""
+    last_err         = ""
+    last_code        = 0
+    fatal_kw         = ["market closed", "trading disabled", "not authorized", "forbidden", "symbol not found", "unknown symbol", "account disabled"]
+
+    ticket_1     = None
+    step_idx_hit = 0
+    post_fill_cap = min(hard_cap_usd + 55.0, 1975.0)
 
     for idx, mult in enumerate(multipliers):
         target_v = vmin if mult == 0.0 else (start_vol * mult)
@@ -714,142 +865,151 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
         if try_vol is None or try_vol in tried_vols:
             continue
 
-        # FINAL HARD DOLLAR-RISK ASSERTION BEFORE SENDING ORDER
         pre_send_risk = (true_sl_dist * try_vol * c_size) + (try_vol * comm_per_lot)
         if pre_send_risk > min(hard_cap_usd + 25.0, 1960.0):
-            print(f"RISK LOCK ABORT ({broker_symbol}): {try_vol}L * {true_sl_dist} * {c_size} = ${pre_send_risk:,.2f} > ${hard_cap_usd:,.2f}", flush=True)
-            return {
-                "ok": False,
-                "status": f"❌ Risk Lock Abort: Calculated ${pre_send_risk:,.0f} > Cap ${hard_cap_usd:,.0f}",
-                "position_id": None, "executed_lot": None, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "real_risk": None
-            }
+            return {**empty_res, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "status": f"❌ Risk Lock Abort: ${pre_send_risk:,.0f} > ${hard_cap_usd:,.0f}"}
 
         tried_vols.append(try_vol)
-
-        payload = {
-            "symbol": str(broker_symbol),
-            "side": direction.upper(),
-            "volume": try_vol,
-            "tpPrice": round(float(final_tp), p_dec),
-            "slPrice": round(float(final_sl), p_dec),
-            "comment": str(comment)[:32]
-        }
-
-        try:
-            r = HTTP_SESSION.post(url, json=payload, headers=_mt_headers(with_idempotency=True), timeout=10.0)
-            last_code = r.status_code
-
-            if r.status_code in (200, 201):
-                pos_id    = None
-                real_fill = broker_entry
-                exec_vol  = try_vol
-                try:
-                    data = r.json()
-                    if isinstance(data, dict):
-                        inner  = data.get("data") if isinstance(data.get("data"), dict) else data
-                        pos_id = inner.get("id") or inner.get("positionId") or inner.get("orderId") or data.get("id")
-                        op_val = inner.get("openPrice") or inner.get("entryPrice") or inner.get("price")
-                        if op_val is not None and float(op_val) > 0:
-                            real_fill = round(float(op_val), p_dec)
-                        vol_val = inner.get("volume")
-                        if vol_val is not None and float(vol_val) > 0:
-                            exec_vol = float(vol_val)
-                    elif isinstance(data, (str, int)):
-                        pos_id = str(data)
-                except Exception:
-                    txt = (r.text or "").strip().strip('"')
-                    if txt and len(txt) < 80:
-                        pos_id = txt
-
-                # Post-Fill Audit directly from Match-Trader GET /v1/positions
-                live_positions = mt_get_open_positions()
-                if live_positions:
-                    matched_p = None
-                    for p in live_positions:
-                        if not isinstance(p, dict):
-                            continue
-                        pid = str(p.get("id") or p.get("positionId") or "")
-                        if pos_id and pid == str(pos_id):
-                            matched_p = p
-                            break
-                    if matched_p is None:
-                        tn = _norm_sym(broker_symbol)
-                        same_sym = [p for p in live_positions if isinstance(p, dict) and _norm_sym(p.get("symbol") or "") == tn]
-                        if same_sym:
-                            matched_p = same_sym[-1]
-                    if matched_p:
-                        pos_id = pos_id or matched_p.get("id") or matched_p.get("positionId")
-                        op_v   = matched_p.get("openPrice") or matched_p.get("entryPrice")
-                        if op_v is not None and float(op_v) > 0:
-                            real_fill = round(float(op_v), p_dec)
-                        vv = matched_p.get("volume")
-                        if vv is not None and float(vv) > 0:
-                            exec_vol = float(vv)
-
-                actual_sl_dist   = abs(real_fill - final_sl)
-                actual_fill_risk = round((actual_sl_dist * exec_vol * c_size) + (exec_vol * comm_per_lot), 2)
-                sl_cap_note      = ""
-
-                if actual_fill_risk > post_fill_cap and pos_id:
-                    safe_dist = max(0.5, (hard_cap_usd - (exec_vol * comm_per_lot)) / max(exec_vol * c_size, 1e-9))
-                    capped_sl = round(real_fill - safe_dist, p_dec) if direction.upper() == "BUY" else round(real_fill + safe_dist, p_dec)
-                    mod_res   = mt_modify_sl(pos_id, capped_sl, p_dec)
-                    if mod_res["ok"]:
-                        final_sl         = capped_sl
-                        actual_sl_dist   = abs(real_fill - final_sl)
-                        actual_fill_risk = round((actual_sl_dist * exec_vol * c_size) + (exec_vol * comm_per_lot), 2)
-                        sl_cap_note      = f" [SL Auto-Capped <= ${hard_cap_usd:,.0f}]"
-                    elif actual_fill_risk > max(hard_cap_usd * 1.25, 2100.0):
-                        closed_ok = mt_emergency_close_position(pos_id)
-                        if closed_ok:
-                            return {
-                                "ok": False,
-                                "status": f"🚨 EMERGENCY CLOSED: Slippage Risk ${actual_fill_risk:,.0f} & SL Patch Failed",
-                                "position_id": None, "executed_lot": exec_vol, "broker_entry": real_fill,
-                                "sl": final_sl, "tp": final_tp, "real_risk": actual_fill_risk
-                            }
-                        sl_cap_note = f" ⚠️ HIGH SLIP RISK ${actual_fill_risk:,.0f} — CHECK APP!"
-
-                adj_note = f" [Margin-Fit: {exec_vol:.2f}L]" if idx > 0 else ""
-                return {
-                    "ok": True,
-                    "status": f"✅ AUTO-EXECUTED (ID: {pos_id or 'OK'}){adj_note}{sl_cap_note}",
-                    "position_id": pos_id,
-                    "executed_lot": exec_vol,
-                    "broker_entry": real_fill,
-                    "sl": round(float(final_sl), p_dec),
-                    "tp": round(float(final_tp), p_dec),
-                    "real_risk": actual_fill_risk
-                }
-
-            err_msg = (r.text or "")[:180]
-            try:
-                err_j = r.json()
-                if isinstance(err_j, dict):
-                    err_msg = f"{err_j.get('title', '')} - {err_j.get('detail', err_j.get('type', ''))}".strip(" -")
-            except Exception:
-                pass
-            last_err = err_msg
-            print(f"MT Order Reject ({broker_symbol} {direction} {try_vol}L, HTTP {r.status_code}): {err_msg}", flush=True)
-
-            low_err = err_msg.lower()
-            if (r.status_code in (409, 400)) and (not any(k in low_err for k in fatal_kw)) and (idx < len(multipliers) - 1):
-                time.sleep(0.25)
-                continue
+        res = _submit_single_mt_order(
+            broker_symbol, direction, try_vol, final_sl, final_tp,
+            p_dec, c_size, comm_per_lot, hard_cap_usd, post_fill_cap, broker_entry, comment
+        )
+        if res["ok"]:
+            ticket_1     = res
+            step_idx_hit = idx
             break
-        except Exception as e:
-            return {"ok": False, "status": f"❌ API Error: {str(e)[:120]}", "position_id": None, "executed_lot": None, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "real_risk": None}
 
-    last_tried = tried_vols[-1] if tried_vols else 0.0
-    return {"ok": False, "status": f"❌ Reject ({last_code}) [Tried: {last_tried:.2f}L]: {last_err[:115]}", "position_id": None, "executed_lot": None, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "real_risk": None}
+        last_code = res["code"]
+        last_err  = res["err"]
+        if not first_reject_msg:
+            first_reject_msg = f"{try_vol:.2f}L rejected ({last_code}): {last_err[:65]}"
+        print(f"MT Order Reject ({broker_symbol} {direction} {try_vol}L, HTTP {last_code}): {last_err}", flush=True)
+
+        low_err = last_err.lower()
+        if (last_code in (409, 400)) and (not any(k in low_err for k in fatal_kw)) and (idx < len(multipliers) - 1):
+            time.sleep(0.20)
+            continue
+        break
+
+    if ticket_1 is None:
+        last_tried = tried_vols[-1] if tried_vols else 0.0
+        return {**empty_res, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "status": f"❌ Reject ({last_code}) [Tried: {last_tried:.2f}L]: {last_err[:115]}"}
+
+    filled_tickets = [ticket_1]
+    exec_notes     = []
+    if first_reject_msg:
+        exec_notes.append(first_reject_msg)
+
+    # MARGIN-AWARE AUTO SPLIT-ORDER TOP-UP (when stepped down significantly below target lot)
+    vol_1 = float(ticket_1["lot"])
+    if step_idx_hit > 0 and vol_1 < (start_vol * 0.85):
+        acct_post = mt_check_account()
+        fm_after  = acct_post.get("free_margin")
+        eq_now    = acct_post.get("equity") or eq_pre
+
+        margin_used_1  = (fm_before - fm_after) if (fm_before is not None and fm_after is not None and fm_before > fm_after) else None
+        margin_per_lot = (margin_used_1 / vol_1) if (margin_used_1 is not None and margin_used_1 > 50.0 and vol_1 > 0) else None
+
+        if margin_used_1 is not None and fm_after is not None:
+            exec_notes.append(f"Mgn: ${margin_used_1:,.0f} used | ${fm_after:,.0f} free")
+
+        # Safety check: If crypto margin/lot looks abnormally huge (>1.3x notional -> broker multiplier may be >1), pause top-up
+        suspicious_mult = bool(info["is_crypto"] and margin_per_lot is not None and margin_per_lot > (ticket_1["entry"] * 1.30))
+        if suspicious_mult:
+            exec_notes.append(f"⚠️ High Mgn/Lot (${margin_per_lot:,.0f}/L) — Split paused for safety")
+        else:
+            fm_cur = fm_after
+            for split_n in range(2, MAX_SPLIT_TICKETS + 1):
+                total_vol_so_far  = sum(t["lot"] for t in filled_tickets)
+                total_risk_so_far = sum(t["risk_usd"] for t in filled_tickets)
+                rem_vol_needed    = start_vol - total_vol_so_far
+                rem_risk_budget   = hard_cap_usd - total_risk_so_far
+
+                if rem_vol_needed < max(vmin, start_vol * 0.12) or rem_risk_budget < 120.0:
+                    break
+
+                max_by_risk = mt_floor_volume(rem_risk_budget / max(loss_per_lot, 1e-9), vmin, vmax, vstep)
+                if max_by_risk is None:
+                    break
+
+                # Cap each top-up at vol_1 so we respect any per-ticket max lot cap
+                cand_topup = min(rem_vol_needed, max_by_risk, vol_1)
+
+                # Respect real measured broker margin + keep >= 18% equity free
+                if fm_cur is not None and margin_per_lot is not None:
+                    min_free_reserve = max(eq_now * FREE_MARGIN_BUF_PCT, 12000.0)
+                    usable_fm        = max(0.0, fm_cur - min_free_reserve)
+                    max_by_margin    = (usable_fm * 0.90) / margin_per_lot
+                    cand_topup       = min(cand_topup, max_by_margin)
+                elif "margin" in first_reject_msg.lower():
+                    break
+
+                topup_vol = mt_floor_volume(cand_topup, vmin, vmax, vstep)
+                if topup_vol is None or topup_vol < max(vmin, start_vol * 0.10):
+                    break
+
+                # Refresh quote briefly to ensure price hasn't run away before split fill
+                q_now = mt_get_live_quote(broker_symbol, fallback_spread=info["spread_cost"])
+                cur_ent = round(q_now["ask"] if direction.upper() == "BUY" else q_now["bid"], p_dec) if q_now else ticket_1["entry"]
+                adv_mv  = (cur_ent - ticket_1["entry"]) if direction.upper() == "BUY" else (ticket_1["entry"] - cur_ent)
+                if adv_mv > (true_sl_dist * 0.25):
+                    exec_notes.append("Split skipped: price moved")
+                    break
+
+                # Try full topup_vol, then 0.65x once if rejected
+                top_ok = None
+                for tv_m in (1.0, 0.65):
+                    tv = mt_floor_volume(topup_vol * tv_m, vmin, vmax, vstep)
+                    if tv is None:
+                        continue
+                    tr_cap = max(rem_risk_budget, 150.0)
+                    r_top = _submit_single_mt_order(
+                        broker_symbol, direction, tv, final_sl, final_tp,
+                        p_dec, c_size, comm_per_lot, tr_cap, tr_cap + 45.0, cur_ent, f"{comment} #{split_n}"
+                    )
+                    if r_top["ok"]:
+                        top_ok = r_top
+                        break
+                    time.sleep(0.18)
+
+                if top_ok:
+                    filled_tickets.append(top_ok)
+                    if fm_cur is not None and margin_per_lot is not None:
+                        fm_cur = max(0.0, fm_cur - (top_ok["lot"] * margin_per_lot))
+                else:
+                    break
+
+    tot_lot  = round(sum(t["lot"] for t in filled_tickets), 2)
+    tot_risk = round(sum(t["risk_usd"] for t in filled_tickets), 2)
+    avg_ent  = round(sum(t["entry"] * t["lot"] for t in filled_tickets) / max(tot_lot, 1e-9), p_dec)
+    ids_txt  = ", ".join([str(t["position_id"] or "OK") for t in filled_tickets])
+
+    if len(filled_tickets) > 1:
+        tag = f" [Split x{len(filled_tickets)}: {tot_lot:.2f}L]"
+    elif step_idx_hit > 0:
+        tag = f" [Broker-Cap: {tot_lot:.2f}L / {start_vol:.2f}L]"
+    else:
+        tag = ""
+
+    return {
+        "ok": True,
+        "status": f"✅ AUTO-EXECUTED (ID: {ids_txt}){tag}{ticket_1.get('note', '')}",
+        "tickets": filled_tickets,
+        "total_lot": tot_lot,
+        "total_risk": tot_risk,
+        "broker_entry": avg_ent,
+        "sl": ticket_1["sl"],
+        "tp": ticket_1["tp"],
+        "exec_note": " | ".join(exec_notes)
+    }
 
 # =====================================================================
-# 3. REAL BROKER STATE SYNC (SURVIVES GITHUB ACTIONS RESTARTS)
+# 3. REAL BROKER STATE SYNC (FIXED DAILY PNL + MULTI-TICKET RECONCILE)
 # =====================================================================
 def save_local_state():
     try:
         payload = {
-            "day_ist": str(current_day_ist),
+            "day_utc": str(current_day_utc),
             "day_start_equity": day_start_equity,
             "trades_today": trades_today,
             "losses_today": losses_today,
@@ -867,7 +1027,7 @@ def load_local_state():
     try:
         with open(STATE_JSON_PATH, "r", encoding="utf-8") as f:
             st = json.load(f)
-        if st.get("day_ist") == str(current_day_ist):
+        if st.get("day_utc") == str(current_day_utc):
             day_start_equity = float(st.get("day_start_equity", STARTING_CAPITAL_USD))
             trades_today     = int(st.get("trades_today", 0))
             losses_today     = int(st.get("losses_today", 0))
@@ -886,7 +1046,7 @@ def _match_pair_key_from_broker_sym(sym_str):
 
 def sync_broker_account_and_positions(startup=False):
     global broker_equity, broker_balance, broker_free_margin, day_start_equity
-    global total_pnl, daily_pnl, trades_today, losses_today, open_trades
+    global total_pnl, daily_pnl, daily_pnl_source, trades_today, losses_today, open_trades
 
     if not _is_mt_token_ready():
         return
@@ -905,13 +1065,19 @@ def sync_broker_account_and_positions(startup=False):
 
     floating_pnl = round(broker_equity - broker_balance, 2)
     hist_today   = mt_get_closed_positions_today()
+
     if hist_today is not None:
-        daily_pnl    = round(hist_today["realized_pnl"] + floating_pnl, 2)
-        trades_today = max(trades_today, hist_today["count"])
-        losses_today = max(losses_today, hist_today["losses"])
+        daily_pnl        = round(hist_today["realized_pnl"] + floating_pnl, 2)
+        daily_pnl_source = "MT_HIST"
+        trades_today     = max(trades_today, hist_today["count"])
+        losses_today     = max(losses_today, hist_today["losses"])
+    elif acct.get("daily_native") is not None:
+        daily_pnl        = round(float(acct["daily_native"]) + floating_pnl, 2)
+        daily_pnl_source = "MT_SUMMARY"
     else:
-        est_daily = round(broker_equity - day_start_equity, 2)
-        daily_pnl = min(est_daily, total_pnl) if total_pnl < 0 else est_daily
+        est_daily        = round(broker_equity - day_start_equity, 2)
+        daily_pnl        = min(est_daily, total_pnl) if total_pnl < 0 else est_daily
+        daily_pnl_source = "SESSION_EST"
 
     live_pos = mt_get_open_positions()
     if live_pos is None:
@@ -931,8 +1097,8 @@ def sync_broker_account_and_positions(startup=False):
             open_trades.remove(tr)
             pair_cooldown_until[tr["pair_key"]] = utc_now() + timedelta(minutes=8)
             send_tg_message(
-                f"📌 <b>POSITION CLOSED ON MATCH-TRADER — {esc(tr['mt5_name'])} ({esc(tr.get('setup_source', 'BOT'))})</b>\n"
-                f"💰 <b>Live Equity:</b> <code>${broker_equity:,.2f}</code> | <b>Daily PnL:</b> <code>${daily_pnl:+,.2f}</code>"
+                f"📌 <b>POSITION CLOSED ON MATCH-TRADER — {esc(tr['mt5_name'])} ({tr['lot']:.2f}L)</b>\n"
+                f"💰 <b>Live Equity:</b> <code>${broker_equity:,.2f}</code> | <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code>"
             )
 
     tracked_ids = {str(t.get("mt_position_id") or "") for t in open_trades}
@@ -955,7 +1121,7 @@ def sync_broker_account_and_positions(startup=False):
 
         sl_dist = abs(entry - sl_px) if sl_px > 0 else info["min_sl_dist"]
         tp_dist = abs(tp_px - entry) if tp_px > 0 else round(sl_dist * TARGET_RR_RATIO, dec)
-        c_size  = float(info["contract_size"])   # HARD-LOCKED
+        c_size  = float(info["contract_size"])
         risk_u  = round((sl_dist * vol * c_size) + (vol * info["comm_per_lot"]), 2)
         be_already = (dir_s == "BUY" and sl_px >= entry) or (dir_s == "SELL" and sl_px > 0 and sl_px <= entry)
 
@@ -998,12 +1164,6 @@ def to_ny(dt_utc):
         return dt_utc.astimezone(ZoneInfo("America/New_York"))
     except Exception:
         return dt_utc - timedelta(hours=5)
-
-def to_london(dt_utc):
-    try:
-        return dt_utc.astimezone(ZoneInfo("Europe/London"))
-    except Exception:
-        return dt_utc
 
 def is_gold_market_open():
     now = ist_now()
@@ -1781,7 +1941,7 @@ def calc_lot_size_strict(pair_key, sl_dist, risk_budget_usd):
         return None, 0.0
 
     spec         = mt_resolve_symbol_spec(pair_key)
-    c_size       = float(info["contract_size"])   # HARD-LOCKED (100.0 Gold, 1.0 BTC)
+    c_size       = float(info["contract_size"])
     vmax         = min(spec["max_lot"], info["max_lot"])
     hard_cap_usd = min(float(risk_budget_usd), HARD_MAX_RISK_USD)
     loss_per_lot = ((sl_dist + info["spread_cost"] + info["slip_cushion"]) * c_size) + info["comm_per_lot"]
@@ -2135,10 +2295,10 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
     }, f"✅ EXECUTED {setup_source} {direction}"
 
 # =====================================================================
-# 9. REAL WALK-FORWARD HISTORICAL BACKTEST SIMULATOR (5M DATA)
+# 9. WALK-FORWARD HISTORICAL BACKTEST SIMULATOR (5M DATA)
 # =====================================================================
 def run_walkforward_backtest(pair_key):
-    df_5m, _, df_1h, _, feed_src = get_synced_ohlc(pair_key)
+    df_5m, _, _, _, feed_src = get_synced_ohlc(pair_key)
     if df_5m is None or len(df_5m) < 120:
         return None
 
@@ -2331,7 +2491,7 @@ def generate_master_chart(snap, signal=None):
         mode_hdr = f"{signal['setup_source']} RUNNER ({signal['direction']} · 1:{signal['actual_rr']:.2f} RR)" if signal else f"LIVE ANALYSIS (5M · {snap['feed_src']})"
         fig.text(0.02, 0.945, f"{info['mt5_name']} • {mode_hdr}", fontsize=10.0, fontweight="bold", color="#0f172a")
         fig.text(0.02, 0.908, f"1H: {smc['h1_bias']} ({smc['pd_zone']}) | {ict['kz']['killzone']}", fontsize=8.2, fontweight="bold", color="#334155")
-        sub_foot = f"SL: {fmt(signal['sl_dist'], dec)} pts | Lot: {signal['lot']:.2f} | Max Risk: ${signal['risk_usd']:,.0f} | 3-Stage Runner Trail" if signal else f"PO3: {ict['po3_phase']} | Feed: {snap['feed_src']}"
+        sub_foot = f"SL: {fmt(signal['sl_dist'], dec)} pts | Total Lot: {signal['lot']:.2f} | Risk: ${signal['risk_usd']:,.0f}" if signal else f"PO3: {ict['po3_phase']} | Feed: {snap['feed_src']}"
         fig.text(0.02, 0.018, sub_foot, fontsize=8.0, color="#475569")
 
         buf = io.BytesIO()
@@ -2354,19 +2514,20 @@ def format_signal_caption(snap, sig, exec_res, risk_mode):
     dec   = info["decimals"]
     ict   = snap["ict"]
     checklist = "\n".join([f"✅ {esc(r)}" for r in sig["reasons"]])
+    note_line = f"\nℹ️ <b>Exec Detail:</b> <i>{esc(exec_res['exec_note'])}</i>" if exec_res.get("exec_note") else ""
 
     return (
         f"🚨 <b>COMPETITION RUNNER — {esc(info['mt5_name'])}</b> 🚨\n"
-        f"🤖 <b>Match-Trader:</b> <b>{esc(exec_res['status'])}</b>\n"
+        f"🤖 <b>Match-Trader:</b> <b>{esc(exec_res['status'])}</b>{note_line}\n"
         f"🏷️ <b>Engine:</b> <b>{esc(sig['setup_title'])}</b> | {esc(risk_mode)}\n\n"
         f"📢 <b>Action:</b> <b>{esc(sig['action'])}</b> | 🕒 {esc(ict['kz']['killzone'])}\n"
-        f"🎯 <b>FILLED ENTRY:</b> <b><code>{fmt(sig['entry'], dec)}</code></b> | 💼 <b>Lot:</b> <b><code>{sig['lot']:.2f}</code></b>\n"
+        f"🎯 <b>FILLED ENTRY:</b> <b><code>{fmt(sig['entry'], dec)}</code></b> | 💼 <b>Total Lot:</b> <b><code>{sig['lot']:.2f}</code></b>\n"
         f"🚀 <b>Runner TP (1:{sig['actual_rr']:.2f} · {fmt(sig['tp_dist'], dec)} pts):</b> <b><code>{fmt(sig['tp2'], dec)}</code></b> (<code>+${sig['reward_usd']:,.2f}</code>)\n"
         f"📌 <b>Target:</b> <i>{esc(sig['tp_reason'])}</i>\n"
         f"🛡️ <b>3-Stage Trail:</b> +1.0R BE (<code>{fmt(sig['tp1'], dec)}</code>) ➔ +1.8R Lock ➔ +2.5R Swing Trail\n"
         f"🛑 <b>Protected SL ({fmt(sig['sl_dist'], dec)} pts):</b> <code>{fmt(sig['sl'], dec)}</code> (Risk: <code>${sig['risk_usd']:,.2f}</code>)\n\n"
         f"🔍 <b>Confirmations:</b>\n{checklist}\n\n"
-        f"💰 <b>Live Equity:</b> <code>${broker_equity:,.2f}</code> | Daily: <code>${daily_pnl:+,.2f}</code> / -$5,000"
+        f"💰 <b>Equity:</b> <code>${broker_equity:,.2f}</code> | Daily ({daily_pnl_source}): <code>${daily_pnl:+,.2f}</code> / -$5,000"
     )
 
 def format_analysis_caption(snap, section="ALL"):
@@ -2429,11 +2590,11 @@ def send_backtest_summary():
     msg = (
         f"📊 <b>LIVE COMPETITION + 5-DAY WALK-FORWARD BACKTEST</b>\n\n"
         f"💰 <b>Real Match-Trader Equity:</b> <b><code>${broker_equity:,.2f}</code></b> (Net: <code>${total_pnl:+,.2f}</code>)\n"
-        f"📅 <b>Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> / -$5,000 | <b>Open Positions:</b> {len(open_trades)}\n\n"
+        f"📅 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -$5,000 | <b>Open Tickets:</b> {len(open_trades)}\n\n"
         f"🧪 <b>Recent 5M Walk-Forward Sim (2.6R Runner + 3-Stage Trail):</b>\n"
         f"{_fmt_bt('XAUUSD', g_bt)}\n"
         f"{_fmt_bt('BTCUSD', b_bt)}\n"
-        f"<i>(Note: Past 5M simulation is illustrative only, not a guarantee of live results.)</i>"
+        f"<i>(Past 5M simulation is illustrative only.)</i>"
     )
     send_tg_message(msg)
 
@@ -2450,14 +2611,14 @@ def send_status():
     open_s = ", ".join([f"{t['mt5_name']} {t['direction']} {t['lot']}L (Risk ${t.get('risk_usd', 0):,.0f})" for t in open_trades]) or "None"
 
     msg = (
-        f"⚡ <b>COMPETITION RUNNER BOT STATUS (CONTRACT-LOCKED)</b>\n\n"
+        f"⚡ <b>COMPETITION RUNNER BOT STATUS (AUTO-SPLIT + REAL PNL)</b>\n\n"
         f"🤖 <b>Match-Trader:</b> <b>{esc(acct['status'])}</b>\n"
         f"📡 <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
-        f"🔒 <b>Locked Multipliers:</b> XAU <code>$100/pt</code> (Max 3.8L) | BTC <code>$1/pt</code> (Max 3.0L)\n"
+        f"🔒 <b>Locked Multipliers:</b> XAU <code>$100/pt</code> (Max 3.8L) | BTC <code>$1/pt</code> (Max 3.0L · Auto-Split ON)\n"
         f"🛡️ <b>Risk Engine:</b> <b>{esc(r_mode)}</b> (Next Cap: <code>${avail_risk:,.0f}</code>)\n"
         f"💰 <b>Real Equity:</b> <code>${broker_equity:,.2f}</code> (Overall: <code>${total_pnl:+,.2f}</code> / -$10,000)\n"
-        f"📉 <b>Real Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> / -$5,000 (Hard Lock: -$3,800)\n"
-        f"📂 <b>Synced Open Positions ({len(open_trades)}):</b> {esc(open_s)}\n"
+        f"📉 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -$5,000 (Hard Lock: -$3,800)\n"
+        f"📂 <b>Synced Open Tickets ({len(open_trades)}):</b> {esc(open_s)}\n"
         f"🔎 <b>Gold:</b> {esc(last_skip_reason.get('XAU/USD', 'Scanning'))}\n"
         f"🔎 <b>BTC:</b> {esc(last_skip_reason.get('BTC/USD', 'Scanning'))}\n\n"
         f"⚡ Commands: <code>/gold</code>, <code>/btc</code>, <code>/why</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/status</code>"
@@ -2568,17 +2729,17 @@ def manage_open_trades(pair_key, df_5m, spot, dec):
                 tr["risk_usd"]    = 0.0
                 save_local_state()
                 send_tg_message(
-                    f"{stage_lbl} — <b>{esc(tr['mt5_name'])}</b>\n"
+                    f"{stage_lbl} — <b>{esc(tr['mt5_name'])} ({tr['lot']:.2f}L)</b>\n"
                     f"🤖 {esc(mod_res['status'])}\n"
                     f"📍 New Protected SL: <code>{fmt(new_sl, dec)}</code> | Runner TP: <code>{fmt(tr['tp2'], dec)}</code>"
                 )
 
 def scan_markets():
-    global current_day_ist, trades_today, losses_today, day_start_equity
+    global current_day_utc, trades_today, losses_today, day_start_equity
 
-    now_i = ist_now()
-    if now_i.date() != current_day_ist:
-        current_day_ist  = now_i.date()
+    now_u = utc_now()
+    if now_u.date() != current_day_utc:
+        current_day_utc  = now_u.date()
         trades_today     = 0
         losses_today     = 0
         day_start_equity = broker_balance
@@ -2634,35 +2795,45 @@ def scan_markets():
                 comment=f"{sig['setup_source']} {sig['direction']}"
             )
 
-            if exec_res["ok"]:
-                if exec_res.get("broker_entry"):
-                    sig["entry"]   = exec_res["broker_entry"]
-                    sig["sl"]      = exec_res["sl"]
-                    sig["tp2"]     = exec_res["tp"]
-                    sig["sl_dist"] = round(abs(sig["entry"] - sig["sl"]), info["decimals"])
-                    sig["initial_sl_dist"] = sig["sl_dist"]
-                    sig["tp_dist"] = round(abs(sig["tp2"] - sig["entry"]), info["decimals"])
-                    sig["tp1"]     = round(sig["entry"] + sig["sl_dist"] * TRAIL_BE_TRIGGER_R, info["decimals"]) if sig["direction"] == "BUY" else round(sig["entry"] - sig["sl_dist"] * TRAIL_BE_TRIGGER_R, info["decimals"])
-                    sig["actual_rr"] = round(sig["tp_dist"] / max(sig["sl_dist"], 1e-9), 2)
-
-                if exec_res.get("executed_lot"):
-                    sig["lot"] = round(float(exec_res["executed_lot"]), 2)
-                if exec_res.get("real_risk") is not None:
-                    sig["risk_usd"]   = float(exec_res["real_risk"])
-                    sig["reward_usd"] = round(sig["tp_dist"] * sig["lot"] * float(info["contract_size"]), 2)
+            if exec_res["ok"] and exec_res["tickets"]:
+                c_size = float(info["contract_size"])
+                sig["entry"]      = exec_res["broker_entry"]
+                sig["sl"]         = exec_res["sl"]
+                sig["tp2"]        = exec_res["tp"]
+                sig["sl_dist"]    = round(abs(sig["entry"] - sig["sl"]), info["decimals"])
+                sig["tp_dist"]    = round(abs(sig["tp2"] - sig["entry"]), info["decimals"])
+                sig["tp1"]        = round(sig["entry"] + sig["sl_dist"] * TRAIL_BE_TRIGGER_R, info["decimals"]) if sig["direction"] == "BUY" else round(sig["entry"] - sig["sl_dist"] * TRAIL_BE_TRIGGER_R, info["decimals"])
+                sig["actual_rr"]  = round(sig["tp_dist"] / max(sig["sl_dist"], 1e-9), 2)
+                sig["lot"]        = exec_res["total_lot"]
+                sig["risk_usd"]   = exec_res["total_risk"]
+                sig["reward_usd"] = round(sig["tp_dist"] * sig["lot"] * c_size, 2)
 
                 trades_today += 1
-                open_trades.append({
-                    **sig,
-                    "pair_key": pair_key,
-                    "mt5_name": info["mt5_name"],
-                    "broker_symbol": info["broker_symbol"],
-                    "mt_position_id": exec_res.get("position_id"),
-                    "trail_stage": 0,
-                    "be_locked": False
-                })
+                # Track every individual filled ticket so 3-Stage Auto-Trail manages all of them
+                for tk in exec_res["tickets"]:
+                    tk_sl_d = round(abs(tk["entry"] - tk["sl"]), info["decimals"])
+                    tk_tp_d = round(abs(tk["tp"] - tk["entry"]), info["decimals"])
+                    rec = {
+                        **sig,
+                        "pair_key": pair_key,
+                        "mt5_name": info["mt5_name"],
+                        "broker_symbol": info["broker_symbol"],
+                        "mt_position_id": tk["position_id"],
+                        "entry": tk["entry"],
+                        "sl": tk["sl"],
+                        "tp2": tk["tp"],
+                        "sl_dist": tk_sl_d,
+                        "initial_sl_dist": max(tk_sl_d, info["min_sl_dist"]),
+                        "tp_dist": tk_tp_d,
+                        "lot": tk["lot"],
+                        "risk_usd": tk["risk_usd"],
+                        "reward_usd": round(tk_tp_d * tk["lot"] * c_size, 2),
+                        "trail_stage": 0,
+                        "be_locked": False
+                    }
+                    open_trades.append(rec)
+                    log_trade_csv(rec, "OPENED", 0.0, 0.0)
                 save_local_state()
-                log_trade_csv(open_trades[-1], "OPENED", 0.0, 0.0)
             else:
                 pair_cooldown_until[pair_key] = utc_now() + timedelta(minutes=2)
 
@@ -2670,7 +2841,7 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res, risk_mode), buf)
 
 if __name__ == "__main__":
-    print("Starting Contract-Locked Competition Runner Bot...", flush=True)
+    print("Starting Auto-Split + Real-PnL Competition Runner Bot...", flush=True)
     flush_old_updates()
     load_local_state()
     sync_broker_account_and_positions(startup=True)
@@ -2685,11 +2856,11 @@ if __name__ == "__main__":
     avail_r, r_mode = get_dynamic_competition_risk()
 
     send_tg_message(
-        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (XAU $100/PT LOT BUG FIXED)</b>\n"
+        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (AUTO-SPLIT + REAL DAILY PNL)</b>\n"
         f"• <b>Match-Trader:</b> {esc(acct_check['status'])}\n"
         f"• <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
-        "• <b>Locked Lot Math:</b> XAU <code>$100/pt</code> (Max 3.8L) | BTC <code>$1/pt</code> (Max 3.0L) + Pre-Send Hard Risk Lock\n"
-        f"• <b>Synced Open:</b> {len(open_trades)} | <b>Real Daily PnL:</b> <code>${daily_pnl:+,.2f}</code> | <b>Risk Mode:</b> {esc(r_mode)}\n"
+        "• <b>BTC Fix:</b> Finer Lot Step-Down · Margin-Aware Auto Split-Order (Max 3 Tickets) · Exact Reject & Margin Detail\n"
+        f"• <b>Synced Open:</b> {len(open_trades)} | <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> | <b>Mode:</b> {esc(r_mode)}\n"
         "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>"
     )
 
