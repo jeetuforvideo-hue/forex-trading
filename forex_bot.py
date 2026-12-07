@@ -67,19 +67,20 @@ AUTO_TRADE_ENABLED    = os.getenv("AUTO_TRADE_ENABLED", "true").lower() == "true
 MATCH_TRADER_BASE_URL = (os.getenv("MATCH_TRADER_BASE_URL") or "https://trader-api.match-trader.com").rstrip("/")
 MATCH_TRADER_TOKEN    = os.getenv("MATCH_TRADER_TOKEN") or "YOUR_MATCH_TRADER_TOKEN"
 
-# Competition Drawdown & Dynamic House-Money Risk Rules
-STARTING_CAPITAL_USD = 100000.0
-BASE_RISK_USD        = 1250.0   # Safe base risk
-DEFENSE_RISK_USD     = 800.0    # Drops here if Daily PnL <= -$2,000
-BOOST_RISK_TIER1_USD = 1600.0   # Unlocks when Total PnL >= +$3,000 and Daily PnL >= $0
-BOOST_RISK_TIER2_USD = 1920.0   # Unlocks when Total PnL >= +$8,000 and Daily PnL >= $0
-HARD_MAX_RISK_USD    = 1920.0   # Safety cushion to stay <= $2,000 incl. comm/slip
-DAILY_STOP_LOSS_USD  = 5000.0
-DAILY_HARD_LOCK_USD  = 3800.0   # Stops trading at -$3,800 daily loss
-OVERALL_MAX_LOSS_USD = 10000.0
-OVERALL_HARD_LOCK    = 8200.0   # Stops trading at -$8,200 overall loss
-MAX_SPLIT_TICKETS    = 3        # Initial fill + up to 2 top-up tickets if per-ticket cap hit
-FREE_MARGIN_BUF_PCT  = 0.18     # Always keep at least 18% of equity free after top-ups
+# Competition Drawdown & Dynamic House-Money Risk Rules (Base at $100k / $5k Daily Limit)
+STARTING_CAPITAL_USD    = 100000.0
+DAILY_LOSS_PCT_OF_START = 0.05     # Daily loss limit = 5% of start-of-day equity/balance
+BASE_RISK_USD           = 1250.0   # Safe base risk (scales proportionally with daily limit)
+DEFENSE_RISK_USD        = 800.0    # Drops here if Daily PnL <= -40% of daily limit
+BOOST_RISK_TIER1_USD    = 1600.0   # Unlocks when Total PnL >= +$3,000 and Daily PnL >= $0
+BOOST_RISK_TIER2_USD    = 1920.0   # Unlocks when Total PnL >= +$8,000 and Daily PnL >= $0
+HARD_MAX_RISK_USD       = 1920.0   # Base cap (38.4% of daily limit -> scales as daily limit grows)
+DAILY_STOP_LOSS_USD     = 5000.0   # Base 5% daily limit at $100k
+DAILY_HARD_LOCK_USD     = 3800.0   # Base 76% hard lock (scales proportionally with daily limit)
+OVERALL_MAX_LOSS_USD    = 10000.0
+OVERALL_HARD_LOCK       = 8200.0   # Stops trading at -$8,200 overall loss
+MAX_SPLIT_TICKETS       = 3        # Initial fill + up to 2 top-up tickets if per-ticket cap hit
+FREE_MARGIN_BUF_PCT     = 0.18     # Always keep at least 18% of equity free after top-ups
 
 # Asymmetric Competition Reward & 3-Stage Runner Trailing
 MIN_RR_RATIO         = 1.80
@@ -177,6 +178,18 @@ closed_trades        = []
 
 current_day_utc      = datetime.now(timezone.utc).date()
 
+def get_dynamic_daily_limits():
+    """
+    Calculates today's 5% dynamic daily loss limit from start-of-day equity/balance,
+    and scales the daily hard lock, max risk per trade, and lot cap proportionally.
+    """
+    base_eq      = max(STARTING_CAPITAL_USD * 0.90, float(day_start_equity or STARTING_CAPITAL_USD))
+    daily_limit  = round(base_eq * DAILY_LOSS_PCT_OF_START, 2)
+    scale_factor = daily_limit / DAILY_STOP_LOSS_USD
+    daily_lock   = round(DAILY_HARD_LOCK_USD * scale_factor, 2)
+    hard_cap_tr  = round(HARD_MAX_RISK_USD * scale_factor, 2)
+    return daily_limit, daily_lock, hard_cap_tr, scale_factor
+
 # =====================================================================
 # 2. MATCH-TRADER OFFICIAL REST API BRIDGE (AUTO SPLIT + MARGIN AUDIT)
 # =====================================================================
@@ -251,10 +264,12 @@ def mt_fetch_all_symbols(force=False):
 
 def mt_resolve_symbol_spec(pair_key):
     info = ASSETS[pair_key]
+    _, _, _, scale = get_dynamic_daily_limits()
+    dyn_max_lot = round(info["max_lot"] * max(1.0, scale), 2)
     fallback = {
         "symbol": info["broker_symbol"],
         "min_lot": info["min_lot"],
-        "max_lot": info["max_lot"],
+        "max_lot": dyn_max_lot,
         "step": 0.01,
         "digits": info["decimals"],
         "contract_size": info["contract_size"],
@@ -289,14 +304,14 @@ def mt_resolve_symbol_spec(pair_key):
 
     sym_name    = str(chosen.get("symbol") or chosen.get("name") or info["broker_symbol"])
     vmin        = float(chosen.get("volumeMin") or chosen.get("minVolume") or chosen.get("minOrderVolume") or info["min_lot"])
-    vmax_broker = float(chosen.get("volumeMax") or chosen.get("maxVolume") or chosen.get("maxOrderVolume") or info["max_lot"])
+    vmax_broker = float(chosen.get("volumeMax") or chosen.get("maxVolume") or chosen.get("maxOrderVolume") or dyn_max_lot)
     vstep       = float(chosen.get("volumeStep") or chosen.get("stepVolume") or chosen.get("volumeIncrement") or 0.01)
     digits      = int(chosen.get("pricePrecision") or chosen.get("digits") or info["decimals"])
 
     return {
         "symbol": sym_name,
         "min_lot": max(vmin, 0.01),
-        "max_lot": min(vmax_broker, info["max_lot"]),
+        "max_lot": min(vmax_broker, dyn_max_lot),
         "step": max(vstep, 0.01),
         "digits": digits,
         "contract_size": info["contract_size"],  # ALWAYS LOCKED (100.0 Gold, 1.0 BTC)
@@ -755,7 +770,7 @@ def _submit_single_mt_order(broker_symbol, direction, try_vol, final_sl, final_t
                 actual_sl_dist   = abs(real_fill - final_sl)
                 actual_fill_risk = round((actual_sl_dist * exec_vol * c_size) + (exec_vol * comm_per_lot), 2)
                 sl_cap_note      = " [SL Auto-Capped]"
-            elif actual_fill_risk > max(hard_cap_usd * 1.25, 2100.0):
+            elif actual_fill_risk > max(hard_cap_usd * 1.25, hard_cap_usd + 180.0):
                 closed_ok = mt_emergency_close_position(pos_id)
                 if closed_ok:
                     return {"ok": False, "code": 499, "err": f"Emergency Closed: Slip Risk ${actual_fill_risk:,.0f}"}
@@ -800,10 +815,11 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     if not _is_mt_token_ready():
         return {**empty_res, "status": "⚠️ MATCH_TRADER_TOKEN Missing (Signal Only)"}
 
+    _, _, dyn_hard_cap, scale = get_dynamic_daily_limits()
     spec          = mt_resolve_symbol_spec(pair_key)
     broker_symbol = spec["symbol"]
     vmin          = spec["min_lot"]
-    vmax          = min(spec["max_lot"], info["max_lot"])
+    vmax          = min(spec["max_lot"], round(info["max_lot"] * max(1.0, scale), 2))
     vstep         = spec["step"]
     p_dec         = spec["digits"]
     c_size        = float(info["contract_size"])
@@ -829,7 +845,7 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
         final_tp = round(broker_entry - tp_dist, p_dec)
 
     true_sl_dist = abs(broker_entry - final_sl)
-    hard_cap_usd = min(float(risk_budget_usd), HARD_MAX_RISK_USD)
+    hard_cap_usd = min(float(risk_budget_usd), dyn_hard_cap)
     loss_per_lot = ((true_sl_dist + live_spread + slip_cushion) * c_size) + comm_per_lot
     start_vol    = mt_floor_volume(hard_cap_usd / max(loss_per_lot, 1e-9), vmin, vmax, vstep)
 
@@ -855,9 +871,9 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     last_code        = 0
     fatal_kw         = ["market closed", "trading disabled", "not authorized", "forbidden", "symbol not found", "unknown symbol", "account disabled"]
 
-    ticket_1     = None
-    step_idx_hit = 0
-    post_fill_cap = min(hard_cap_usd + 55.0, 1975.0)
+    ticket_1      = None
+    step_idx_hit  = 0
+    post_fill_cap = round(hard_cap_usd * 1.03, 2)
 
     for idx, mult in enumerate(multipliers):
         target_v = vmin if mult == 0.0 else (start_vol * mult)
@@ -866,7 +882,7 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
             continue
 
         pre_send_risk = (true_sl_dist * try_vol * c_size) + (try_vol * comm_per_lot)
-        if pre_send_risk > min(hard_cap_usd + 25.0, 1960.0):
+        if pre_send_risk > round(hard_cap_usd * 1.02, 2):
             return {**empty_res, "broker_entry": broker_entry, "sl": final_sl, "tp": final_tp, "status": f"❌ Risk Lock Abort: ${pre_send_risk:,.0f} > ${hard_cap_usd:,.0f}"}
 
         tried_vols.append(try_vol)
@@ -1071,6 +1087,9 @@ def sync_broker_account_and_positions(startup=False):
         daily_pnl_source = "MT_HIST"
         trades_today     = max(trades_today, hist_today["count"])
         losses_today     = max(losses_today, hist_today["losses"])
+        calc_start       = round(broker_balance - hist_today["realized_pnl"], 2)
+        if calc_start > 0:
+            day_start_equity = calc_start
     elif acct.get("daily_native") is not None:
         daily_pnl        = round(float(acct["daily_native"]) + floating_pnl, 2)
         daily_pnl_source = "MT_SUMMARY"
@@ -1913,26 +1932,34 @@ def refresh_optional_context_bg(pair_key, spot, df_5m):
 # 8. COMPETITION DYNAMIC RISK + ASYMMETRIC RUNNER PLANNER
 # =====================================================================
 def get_dynamic_competition_risk():
-    if daily_pnl <= -DAILY_HARD_LOCK_USD or total_pnl <= -OVERALL_HARD_LOCK:
+    daily_limit, daily_lock, hard_cap_tr, scale = get_dynamic_daily_limits()
+
+    if daily_pnl <= -daily_lock or total_pnl <= -OVERALL_HARD_LOCK:
         return 0.0, "🔴 DRAWDOWN LOCKED"
 
     open_risk   = sum(t["risk_usd"] for t in open_trades if not t.get("be_locked"))
-    rem_daily   = DAILY_HARD_LOCK_USD + daily_pnl - open_risk
+    rem_daily   = daily_lock + daily_pnl - open_risk
     rem_overall = OVERALL_HARD_LOCK + total_pnl - open_risk
     safe_room   = min(rem_daily, rem_overall)
     if safe_room < 350.0:
         return 0.0, "🔴 OPEN RISK CAP REACHED"
 
-    if daily_pnl <= -2000.0 or total_pnl <= -3500.0:
-        target_r, mode = DEFENSE_RISK_USD, "🛡️ DEFENSE ($800)"
-    elif total_pnl >= 8000.0 and daily_pnl >= 0.0:
-        target_r, mode = BOOST_RISK_TIER2_USD, "🚀 COMPOUND T2 ($1,920)"
-    elif total_pnl >= 3000.0 and daily_pnl >= 0.0:
-        target_r, mode = BOOST_RISK_TIER1_USD, "🔥 COMPOUND T1 ($1,600)"
-    else:
-        target_r, mode = BASE_RISK_USD, "⚖️ BASE ($1,250)"
+    def_trigger = round(2000.0 * scale, 2)
+    def_risk    = round(DEFENSE_RISK_USD * scale, 2)
+    base_risk   = round(BASE_RISK_USD * scale, 2)
+    t1_risk     = round(BOOST_RISK_TIER1_USD * scale, 2)
+    t2_risk     = round(BOOST_RISK_TIER2_USD * scale, 2)
 
-    final_r = round(min(target_r, safe_room, HARD_MAX_RISK_USD), 2)
+    if daily_pnl <= -def_trigger or total_pnl <= -3500.0:
+        target_r, mode = def_risk, f"🛡️ DEFENSE (${def_risk:,.0f})"
+    elif total_pnl >= 8000.0 and daily_pnl >= 0.0:
+        target_r, mode = t2_risk, f"🚀 COMPOUND T2 (${t2_risk:,.0f})"
+    elif total_pnl >= 3000.0 and daily_pnl >= 0.0:
+        target_r, mode = t1_risk, f"🔥 COMPOUND T1 (${t1_risk:,.0f})"
+    else:
+        target_r, mode = base_risk, f"⚖️ BASE (${base_risk:,.0f})"
+
+    final_r = round(min(target_r, safe_room, hard_cap_tr), 2)
     return final_r, mode
 
 def calc_lot_size_strict(pair_key, sl_dist, risk_budget_usd):
@@ -1940,10 +1967,11 @@ def calc_lot_size_strict(pair_key, sl_dist, risk_budget_usd):
     if risk_budget_usd <= 0 or sl_dist < info["min_sl_dist"] or sl_dist > info["max_sl_dist"]:
         return None, 0.0
 
+    _, _, dyn_hard_cap, scale = get_dynamic_daily_limits()
     spec         = mt_resolve_symbol_spec(pair_key)
     c_size       = float(info["contract_size"])
-    vmax         = min(spec["max_lot"], info["max_lot"])
-    hard_cap_usd = min(float(risk_budget_usd), HARD_MAX_RISK_USD)
+    vmax         = min(spec["max_lot"], round(info["max_lot"] * max(1.0, scale), 2))
+    hard_cap_usd = min(float(risk_budget_usd), dyn_hard_cap)
     loss_per_lot = ((sl_dist + info["spread_cost"] + info["slip_cushion"]) * c_size) + info["comm_per_lot"]
     lot          = mt_floor_volume(hard_cap_usd / max(loss_per_lot, 1e-9), spec["min_lot"], vmax, spec["step"])
     if lot is None:
@@ -2513,6 +2541,7 @@ def format_signal_caption(snap, sig, exec_res, risk_mode):
     info  = snap["info"]
     dec   = info["decimals"]
     ict   = snap["ict"]
+    daily_limit, _, _, _ = get_dynamic_daily_limits()
     checklist = "\n".join([f"✅ {esc(r)}" for r in sig["reasons"]])
     note_line = f"\nℹ️ <b>Exec Detail:</b> <i>{esc(exec_res['exec_note'])}</i>" if exec_res.get("exec_note") else ""
 
@@ -2527,7 +2556,7 @@ def format_signal_caption(snap, sig, exec_res, risk_mode):
         f"🛡️ <b>3-Stage Trail:</b> +1.0R BE (<code>{fmt(sig['tp1'], dec)}</code>) ➔ +1.8R Lock ➔ +2.5R Swing Trail\n"
         f"🛑 <b>Protected SL ({fmt(sig['sl_dist'], dec)} pts):</b> <code>{fmt(sig['sl'], dec)}</code> (Risk: <code>${sig['risk_usd']:,.2f}</code>)\n\n"
         f"🔍 <b>Confirmations:</b>\n{checklist}\n\n"
-        f"💰 <b>Equity:</b> <code>${broker_equity:,.2f}</code> | Daily ({daily_pnl_source}): <code>${daily_pnl:+,.2f}</code> / -$5,000"
+        f"💰 <b>Equity:</b> <code>${broker_equity:,.2f}</code> | Daily ({daily_pnl_source}): <code>${daily_pnl:+,.2f}</code> / -${daily_limit:,.0f}"
     )
 
 def format_analysis_caption(snap, section="ALL"):
@@ -2561,24 +2590,26 @@ def send_analysis_report(pair_key, section="ALL"):
 def send_why_report():
     sync_broker_account_and_positions()
     avail, r_mode = get_dynamic_competition_risk()
+    daily_limit, _, _, scale = get_dynamic_daily_limits()
     lines = ["🔎 <b>LIVE SCANNER DIAGNOSTIC (/why)</b>\n"]
     for p_key, p_info in ASSETS.items():
         snap = build_full_master_snapshot(p_key)
         if snap is None:
             lines.append(f"• <b>{p_info['mt5_name']}:</b> Data fetch pending")
             continue
-        _, reason = evaluate_master_smc_ict_signal(snap, max(avail, BASE_RISK_USD))
+        _, reason = evaluate_master_smc_ict_signal(snap, max(avail, round(BASE_RISK_USD * scale, 2)))
         last_skip_reason[p_key] = reason
         lines.append(
             f"• <b>{p_info['mt5_name']}</b> (<code>{fmt(snap['spot'], p_info['decimals'])}</code> | {esc(snap['feed_src'])} | ATR: <code>{fmt(snap['atr_5m'], p_info['decimals'])}</code>)\n"
             f"  └ <b>Status:</b> {esc(reason)}"
         )
-    lines.append(f"\n🛡️ <b>Risk Mode:</b> {esc(r_mode)} (Avail: <code>${avail:,.0f}</code>) | 🕒 {ist_now().strftime('%I:%M %p IST')}")
+    lines.append(f"\n🛡️ <b>Risk Mode:</b> {esc(r_mode)} (Avail: <code>${avail:,.0f}</code> | 5% Limit: <code>${daily_limit:,.0f}</code>) | 🕒 {ist_now().strftime('%I:%M %p IST')}")
     send_tg_message("\n".join(lines))
 
 def send_backtest_summary():
     sync_broker_account_and_positions()
     send_chat_action("typing")
+    daily_limit, _, _, _ = get_dynamic_daily_limits()
     g_bt = run_walkforward_backtest("XAU/USD")
     b_bt = run_walkforward_backtest("BTC/USD")
 
@@ -2590,7 +2621,7 @@ def send_backtest_summary():
     msg = (
         f"📊 <b>LIVE COMPETITION + 5-DAY WALK-FORWARD BACKTEST</b>\n\n"
         f"💰 <b>Real Match-Trader Equity:</b> <b><code>${broker_equity:,.2f}</code></b> (Net: <code>${total_pnl:+,.2f}</code>)\n"
-        f"📅 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -$5,000 | <b>Open Tickets:</b> {len(open_trades)}\n\n"
+        f"📅 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -${daily_limit:,.0f} | <b>Open Tickets:</b> {len(open_trades)}\n\n"
         f"🧪 <b>Recent 5M Walk-Forward Sim (2.6R Runner + 3-Stage Trail):</b>\n"
         f"{_fmt_bt('XAUUSD', g_bt)}\n"
         f"{_fmt_bt('BTCUSD', b_bt)}\n"
@@ -2601,6 +2632,7 @@ def send_backtest_summary():
 def send_status():
     sync_broker_account_and_positions()
     avail_risk, r_mode = get_dynamic_competition_risk()
+    daily_limit, daily_lock, _, scale = get_dynamic_daily_limits()
     acct   = mt_check_account()
     xau_sp = mt_resolve_symbol_spec("XAU/USD")
     btc_sp = mt_resolve_symbol_spec("BTC/USD")
@@ -2611,13 +2643,13 @@ def send_status():
     open_s = ", ".join([f"{t['mt5_name']} {t['direction']} {t['lot']}L (Risk ${t.get('risk_usd', 0):,.0f})" for t in open_trades]) or "None"
 
     msg = (
-        f"⚡ <b>COMPETITION RUNNER BOT STATUS (AUTO-SPLIT + REAL PNL)</b>\n\n"
+        f"⚡ <b>COMPETITION RUNNER BOT STATUS (AUTO-SCALE + AUTO-SPLIT)</b>\n\n"
         f"🤖 <b>Match-Trader:</b> <b>{esc(acct['status'])}</b>\n"
         f"📡 <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
-        f"🔒 <b>Locked Multipliers:</b> XAU <code>$100/pt</code> (Max 3.8L) | BTC <code>$1/pt</code> (Max 3.0L · Auto-Split ON)\n"
+        f"🔒 <b>Scaled Max Lots ({scale:.2f}x):</b> XAU <code>{xau_sp['max_lot']:.2f}L</code> | BTC <code>{btc_sp['max_lot']:.2f}L</code>\n"
         f"🛡️ <b>Risk Engine:</b> <b>{esc(r_mode)}</b> (Next Cap: <code>${avail_risk:,.0f}</code>)\n"
         f"💰 <b>Real Equity:</b> <code>${broker_equity:,.2f}</code> (Overall: <code>${total_pnl:+,.2f}</code> / -$10,000)\n"
-        f"📉 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -$5,000 (Hard Lock: -$3,800)\n"
+        f"📉 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -${daily_limit:,.0f} (Hard Lock: -${daily_lock:,.0f})\n"
         f"📂 <b>Synced Open Tickets ({len(open_trades)}):</b> {esc(open_s)}\n"
         f"🔎 <b>Gold:</b> {esc(last_skip_reason.get('XAU/USD', 'Scanning'))}\n"
         f"🔎 <b>BTC:</b> {esc(last_skip_reason.get('BTC/USD', 'Scanning'))}\n\n"
@@ -2742,7 +2774,7 @@ def scan_markets():
         current_day_utc  = now_u.date()
         trades_today     = 0
         losses_today     = 0
-        day_start_equity = broker_balance
+        day_start_equity = broker_equity if broker_equity > 0 else broker_balance
 
     sync_broker_account_and_positions()
 
@@ -2841,7 +2873,7 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res, risk_mode), buf)
 
 if __name__ == "__main__":
-    print("Starting Auto-Split + Real-PnL Competition Runner Bot...", flush=True)
+    print("Starting Auto-Scaled Daily-Limit Competition Runner Bot...", flush=True)
     flush_old_updates()
     load_local_state()
     sync_broker_account_and_positions(startup=True)
@@ -2854,12 +2886,13 @@ if __name__ == "__main__":
     xau_qt     = f"{xau_q['bid']:,.2f}/{xau_q['ask']:,.2f} ({xau_q['source']})" if xau_q else "❌ N/A"
     btc_qt     = f"{btc_q['bid']:,.2f}/{btc_q['ask']:,.2f} ({btc_q['source']})" if btc_q else "❌ N/A"
     avail_r, r_mode = get_dynamic_competition_risk()
+    daily_limit, daily_lock, _, scale = get_dynamic_daily_limits()
 
     send_tg_message(
-        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (AUTO-SPLIT + REAL DAILY PNL)</b>\n"
+        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (5% DAILY-LIMIT AUTO-SCALING)</b>\n"
         f"• <b>Match-Trader:</b> {esc(acct_check['status'])}\n"
         f"• <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
-        "• <b>BTC Fix:</b> Finer Lot Step-Down · Margin-Aware Auto Split-Order (Max 3 Tickets) · Exact Reject & Margin Detail\n"
+        f"• <b>5% Dynamic Scaling ({scale:.2f}x):</b> Daily Limit <code>-${daily_limit:,.0f}</code> | Lock <code>-${daily_lock:,.0f}</code> | Next Risk <code>${avail_r:,.0f}</code>\n"
         f"• <b>Synced Open:</b> {len(open_trades)} | <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> | <b>Mode:</b> {esc(r_mode)}\n"
         "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>"
     )
