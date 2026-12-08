@@ -1510,7 +1510,7 @@ def detect_swings(df, left=2, right=2):
     return sw_h, sw_l
 
 # =====================================================================
-# 7. BALANCED SMC + ICT + STRICT BIAS & CANDLE BEHAVIOR ENGINES
+# 7. BALANCED SMC + ICT + STRICT BIAS & 5-PATTERN CANDLE BEHAVIOR ENGINE
 # =====================================================================
 def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     atr_15m = max(compute_atr(df_15m, 14), 1e-6)
@@ -1693,19 +1693,30 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
 
 def validate_candle_behavior(df_5m, atr, direction):
     """
-    STRICT 5M CANDLE BEHAVIOR CONFIRMATION:
-    Blocks tiny choppy/indecisive candles and requires genuine price-action confirmation:
-    1) Strong Momentum / Engulfing Close beyond previous candle body, OR
-    2) Clean Liquidity Sweep + Rejection Pinbar closing strongly in bias direction.
+    COMPLETE 5M SETUP CANDLE BEHAVIOR ENGINE (5 Institutional Confirmations):
+    Blocks tiny/choppy candles, climax spikes, and heavy opposing rejection wicks.
+    Allows trade ONLY when setup prints one of these 5 clean behaviors:
+      1) Strong Momentum / Engulfing Close beyond previous candle body
+      2) Sweep & Rejection Pinbar / Hammer / Shooting Star (same-color OR strong opposite-color)
+      3) 2-Candle Sweep/Rejection + Follow-Through Breakout beyond c1 High/Low
+      4) CISD / Deep 60%+ Body Recovery of an opposing candle
+      5) Inside-Bar Coil Breakout expanding in bias direction
     """
+    if len(df_5m) < 5:
+        return False, "Candle Behavior: Insufficient 5M bars"
+
     c0 = df_5m.iloc[-2]
     c1 = df_5m.iloc[-3]
+    c2 = df_5m.iloc[-4]
 
     o0, h0, l0, cl0 = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
     o1, h1, l1, cl1 = float(c1["Open"]), float(c1["High"]), float(c1["Low"]), float(c1["Close"])
+    o2, h2, l2, cl2 = float(c2["Open"]), float(c2["High"]), float(c2["Low"]), float(c2["Close"])
 
     rng0       = max(h0 - l0, 1e-9)
+    rng1       = max(h1 - l1, 1e-9)
     body0      = abs(cl0 - o0)
+    body1      = abs(cl1 - o1)
     body_r     = body0 / rng0
     close_pos  = (cl0 - l0) / rng0
     upper_wick = (h0 - max(o0, cl0)) / rng0
@@ -1716,37 +1727,109 @@ def validate_candle_behavior(df_5m, atr, direction):
     if rng0 > (atr * 2.60):
         return False, f"Climax spike candle ({rng0/atr:.1f}x ATR — trap avoid)"
 
+    c1_inside = (h1 <= h2) and (l1 >= l2)
+
     if direction == "BUY":
-        if cl0 <= o0:
-            return False, "Candle Behavior: Waiting bullish confirmation candle"
         if upper_wick > 0.25:
             return False, f"Candle Behavior: Upper rejection wick ({upper_wick*100:.0f}%) — BUY skip"
 
         prev_body_top = max(o1, cl1)
-        is_momentum   = (body_r >= 0.50 and close_pos >= 0.72 and cl0 > prev_body_top)
-        is_pinbar_rej = (rng0 >= atr * 0.65 and l0 < l1 and lower_wick >= 0.35 and upper_wick <= 0.20 and close_pos >= 0.68)
+        c1_lower_wick = (min(o1, cl1) - l1) / rng1
+
+        # 1. Strong Momentum / Engulfing Close
+        is_momentum = (
+            cl0 > o0 and body_r >= 0.50 and close_pos >= 0.72 and cl0 > prev_body_top
+        )
+        # 2A. Same-Color Sweep & Rejection Pinbar / Hammer
+        is_same_pinbar = (
+            cl0 >= o0 and rng0 >= atr * 0.65 and l0 < l1
+            and lower_wick >= 0.35 and upper_wick <= 0.20 and close_pos >= 0.68
+        )
+        # 2B. Opposite-Color Deep Hammer (huge lower rejection wick, tiny red body at top)
+        is_opp_hammer = (
+            cl0 < o0 and rng0 >= atr * 0.70 and l0 < l1
+            and lower_wick >= 0.50 and upper_wick <= 0.15 and close_pos >= 0.70
+        )
+        # 3. 2-Candle Sweep/Rejection + Bullish Follow-Through Breakout
+        is_2bar_follow = (
+            cl0 > o0 and ((l1 < l2) or (c1_lower_wick >= 0.32))
+            and body_r >= 0.45 and close_pos >= 0.68 and cl0 > h1
+        )
+        # 4. CISD / 60%+ Recovery of Opposing Bearish Candle
+        is_cisd_recovery = (
+            cl1 < o1 and body1 >= atr * 0.35 and cl0 > o0
+            and body_r >= 0.50 and upper_wick <= 0.22 and close_pos >= 0.70
+            and cl0 >= (cl1 + body1 * 0.60)
+        )
+        # 5. Inside-Bar Coil Breakout
+        is_inside_brk = (
+            c1_inside and cl0 > o0 and body_r >= 0.50
+            and upper_wick <= 0.22 and close_pos >= 0.72
+            and cl0 > h1 and cl0 > max(o2, cl2)
+        )
 
         if is_momentum:
-            return True, "Candle: Bullish Momentum/Engulfing Close"
-        if is_pinbar_rej:
-            return True, "Candle: Bullish Sweep & Rejection Pinbar"
-        return False, f"Candle Behavior: Weak BUY candle (body {body_r*100:.0f}%, no break above prev body)"
+            return True, "Candle: Bullish Momentum/Engulfing"
+        if is_2bar_follow:
+            return True, "Candle: 2-Bar Sweep + Bullish Breakout"
+        if is_same_pinbar or is_opp_hammer:
+            return True, "Candle: Bullish Sweep & Rejection Hammer"
+        if is_cisd_recovery:
+            return True, "Candle: Bullish CISD (60%+ Recovery)"
+        if is_inside_brk:
+            return True, "Candle: Bullish Inside-Bar Breakout"
+        return False, f"Candle Behavior: No BUY confirmation (body {body_r*100:.0f}%, close {close_pos*100:.0f}%)"
 
     if direction == "SELL":
-        if cl0 >= o0:
-            return False, "Candle Behavior: Waiting bearish confirmation candle"
         if lower_wick > 0.25:
             return False, f"Candle Behavior: Lower rejection wick ({lower_wick*100:.0f}%) — SELL skip"
 
         prev_body_bot = min(o1, cl1)
-        is_momentum   = (body_r >= 0.50 and close_pos <= 0.28 and cl0 < prev_body_bot)
-        is_pinbar_rej = (rng0 >= atr * 0.65 and h0 > h1 and upper_wick >= 0.35 and lower_wick <= 0.20 and close_pos <= 0.32)
+        c1_upper_wick = (h1 - max(o1, cl1)) / rng1
+
+        # 1. Strong Momentum / Engulfing Close
+        is_momentum = (
+            cl0 < o0 and body_r >= 0.50 and close_pos <= 0.28 and cl0 < prev_body_bot
+        )
+        # 2A. Same-Color Sweep & Rejection Shooting Star
+        is_same_pinbar = (
+            cl0 <= o0 and rng0 >= atr * 0.65 and h0 > h1
+            and upper_wick >= 0.35 and lower_wick <= 0.20 and close_pos <= 0.32
+        )
+        # 2B. Opposite-Color Deep Shooting Star (huge upper rejection wick, tiny green body at bottom)
+        is_opp_star = (
+            cl0 > o0 and rng0 >= atr * 0.70 and h0 > h1
+            and upper_wick >= 0.50 and lower_wick <= 0.15 and close_pos <= 0.30
+        )
+        # 3. 2-Candle Sweep/Rejection + Bearish Follow-Through Breakdown
+        is_2bar_follow = (
+            cl0 < o0 and ((h1 > h2) or (c1_upper_wick >= 0.32))
+            and body_r >= 0.45 and close_pos <= 0.32 and cl0 < l1
+        )
+        # 4. CISD / 60%+ Recovery of Opposing Bullish Candle
+        is_cisd_recovery = (
+            cl1 > o1 and body1 >= atr * 0.35 and cl0 < o0
+            and body_r >= 0.50 and lower_wick <= 0.22 and close_pos <= 0.30
+            and cl0 <= (cl1 - body1 * 0.60)
+        )
+        # 5. Inside-Bar Coil Breakdown
+        is_inside_brk = (
+            c1_inside and cl0 < o0 and body_r >= 0.50
+            and lower_wick <= 0.22 and close_pos <= 0.28
+            and cl0 < l1 and cl0 < min(o2, cl2)
+        )
 
         if is_momentum:
-            return True, "Candle: Bearish Momentum/Engulfing Close"
-        if is_pinbar_rej:
-            return True, "Candle: Bearish Sweep & Rejection Pinbar"
-        return False, f"Candle Behavior: Weak SELL candle (body {body_r*100:.0f}%, no break below prev body)"
+            return True, "Candle: Bearish Momentum/Engulfing"
+        if is_2bar_follow:
+            return True, "Candle: 2-Bar Sweep + Bearish Breakdown"
+        if is_same_pinbar or is_opp_star:
+            return True, "Candle: Bearish Sweep & Shooting Star"
+        if is_cisd_recovery:
+            return True, "Candle: Bearish CISD (60%+ Recovery)"
+        if is_inside_brk:
+            return True, "Candle: Bearish Inside-Bar Breakdown"
+        return False, f"Candle Behavior: No SELL confirmation (body {body_r*100:.0f}%, close {close_pos*100:.0f}%)"
 
     return False, "Candle Behavior: Invalid direction"
 
@@ -2270,17 +2353,11 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
         return None, f"Anti-Flip Lock: Pichhla {prev_dir} tha — {allowed_dir} {rem_m}m blocked"
 
     # ==========================================================
-    # 2. STRICT 5M CANDLE BEHAVIOR CONFIRMATION
+    # 2. COMPLETE 5M CANDLE BEHAVIOR CONFIRMATION
     # ==========================================================
     candle_ok, candle_msg = validate_candle_behavior(df_5m, atr, allowed_dir)
     if not candle_ok:
         return None, candle_msg
-
-    c0 = df_5m.iloc[-2]
-    o0, h0, l0, cl0 = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
-    rng0       = max(h0 - l0, 1e-9)
-    body_r     = abs(cl0 - o0) / rng0
-    close_pos  = (cl0 - l0) / rng0
 
     in_sb_or_macro = (ict["kz"]["silver_bullet"] != "Inactive") or ("ACTIVE" in ict["kz"]["macro"])
     vwap_dist_atr  = (spot - amt["vwap"]) / max(atr, 1e-6)
@@ -2307,8 +2384,8 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 
         if smc["ltf_broke_up"]:
             smc_confirms.append(f"SMC: {smc['ltf_event']}")
-        if (smc["tapped_bull_poi"] or smc["tapped_bull_5m_ob"] or smc["idm_sweep_bull"]) and body_r >= 0.50 and close_pos >= 0.72:
-            smc_confirms.append("SMC: Displacement Rejection from POI")
+        if (smc["tapped_bull_poi"] or smc["tapped_bull_5m_ob"] or smc["idm_sweep_bull"]) and candle_ok:
+            smc_confirms.append(f"SMC: POI Confirmed ({candle_msg})")
 
         if ict["sweep_bias"] == +1:
             ict_triggers.append(f"ICT: {ict['sweep_event']}")
@@ -2323,8 +2400,8 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
             ict_confirms.append("ICT: Fresh 5M Bullish FVG (BISI)")
         if ict["bull_ifvg_fresh"]:
             ict_confirms.append("ICT: 5M Bullish Inverse FVG (IFVG)")
-        if (ict["sweep_bias"] == +1 or ict["tapped_bull_fvg"]) and body_r >= 0.50 and close_pos >= 0.72:
-            ict_confirms.append("ICT: Strong Bullish Displacement")
+        if (ict["sweep_bias"] == +1 or ict["tapped_bull_fvg"]) and candle_ok:
+            ict_confirms.append(f"ICT: Setup Confirmed ({candle_msg})")
 
     else:
         if smc["pos_pct"] < 16.0 and amt["state"] != "ACCEPT_BELOW":
@@ -2345,8 +2422,8 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 
         if smc["ltf_broke_down"]:
             smc_confirms.append(f"SMC: {smc['ltf_event']}")
-        if (smc["tapped_bear_poi"] or smc["tapped_bear_5m_ob"] or smc["idm_sweep_bear"]) and body_r >= 0.50 and close_pos <= 0.28:
-            smc_confirms.append("SMC: Displacement Rejection from POI")
+        if (smc["tapped_bear_poi"] or smc["tapped_bear_5m_ob"] or smc["idm_sweep_bear"]) and candle_ok:
+            smc_confirms.append(f"SMC: POI Confirmed ({candle_msg})")
 
         if ict["sweep_bias"] == -1:
             ict_triggers.append(f"ICT: {ict['sweep_event']}")
@@ -2361,8 +2438,8 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
             ict_confirms.append("ICT: Fresh 5M Bearish FVG (SIBI)")
         if ict["bear_ifvg_fresh"]:
             ict_confirms.append("ICT: 5M Bearish Inverse FVG (IFVG)")
-        if (ict["sweep_bias"] == -1 or ict["tapped_bear_fvg"]) and body_r >= 0.50 and close_pos <= 0.28:
-            ict_confirms.append("ICT: Strong Bearish Displacement")
+        if (ict["sweep_bias"] == -1 or ict["tapped_bear_fvg"]) and candle_ok:
+            ict_confirms.append(f"ICT: Setup Confirmed ({candle_msg})")
 
     smc_full    = bool(smc_triggers and smc_confirms)
     ict_full    = bool(ict_triggers and ict_confirms)
@@ -2727,12 +2804,12 @@ def send_status():
     open_s = ", ".join([f"{t['mt5_name']} {t['direction']} {t['lot']}L (Risk ${t.get('risk_usd', 0):,.0f})" for t in open_trades]) or "None"
 
     msg = (
-        f"⚡ <b>COMPETITION RUNNER BOT STATUS (ALL SESSIONS ON)</b>\n\n"
+        f"⚡ <b>COMPETITION RUNNER BOT STATUS (5-PATTERN CANDLE ENGINE)</b>\n\n"
         f"🤖 <b>Match-Trader:</b> <b>{esc(acct['status'])}</b>\n"
         f"📡 <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
         f"🕒 <b>Sessions:</b> All Sessions Active (Gold 24x5 · BTC 24x7)\n"
         f"🔒 <b>Scaled Max Lots ({scale:.2f}x):</b> XAU <code>{xau_sp['max_lot']:.2f}L</code> | BTC <code>{btc_sp['max_lot']:.2f}L</code>\n"
-        f"🧭 <b>Bias & Candle Rules:</b> 1H+15M Aligned Only (No Ranging) · {OPPOSITE_DIR_LOCK_MIN}m Anti-Flip · Strict 5M Behavior\n"
+        f"🧭 <b>Bias & Candle Rules:</b> 1H+15M Aligned Only · {OPPOSITE_DIR_LOCK_MIN}m Anti-Flip · 5 Candle Confirmations\n"
         f"🛡️ <b>Risk Engine:</b> <b>{esc(r_mode)}</b> (Next Cap: <code>${avail_risk:,.0f}</code>)\n"
         f"💰 <b>Real Equity:</b> <code>${broker_equity:,.2f}</code> (Overall: <code>${total_pnl:+,.2f}</code> / -$10,000)\n"
         f"📉 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -${daily_limit:,.0f} (Hard Lock: -${daily_lock:,.0f})\n"
@@ -2963,7 +3040,7 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res, risk_mode), buf)
 
 if __name__ == "__main__":
-    print("Starting All-Sessions Strict-Bias Competition Runner Bot...", flush=True)
+    print("Starting All-Sessions 5-Pattern Candle Competition Runner Bot...", flush=True)
     flush_old_updates()
     load_local_state()
     sync_broker_account_and_positions(startup=True)
@@ -2979,11 +3056,11 @@ if __name__ == "__main__":
     daily_limit, daily_lock, _, scale = get_dynamic_daily_limits()
 
     send_tg_message(
-        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (ALL SESSIONS · STRICT BIAS + CANDLE)</b>\n"
+        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (5-PATTERN CANDLE ENGINE)</b>\n"
         f"• <b>Match-Trader:</b> {esc(acct_check['status'])}\n"
         f"• <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
         "• <b>Sessions:</b> All Sessions ON (Gold 24x5 · BTC 24x7 · No Session Block)\n"
-        f"• <b>Guards:</b> 1H+15M Aligned Bias Only (No Ranging) · {OPPOSITE_DIR_LOCK_MIN}m Anti-Flip · Strict 5M Candle Confirmation\n"
+        f"• <b>Candle Engine:</b> Momentum/Engulfing · Sweep Hammer/Star · 2-Bar Follow-Through · 60% CISD · Inside-Bar Breakout\n"
         f"• <b>5% Dynamic Scaling ({scale:.2f}x):</b> Daily Limit <code>-${daily_limit:,.0f}</code> | Lock <code>-${daily_lock:,.0f}</code> | Next Risk <code>${avail_r:,.0f}</code>\n"
         f"• <b>Synced Open:</b> {len(open_trades)} | <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> | <b>Mode:</b> {esc(r_mode)}\n"
         "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>"
