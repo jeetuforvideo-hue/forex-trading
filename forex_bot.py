@@ -56,7 +56,7 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=10)
 
 # =====================================================================
-# 1. CONFIGURATION (COMPETITION RUNNER · ALL SESSIONS + STRICT BIAS)
+# 1. CONFIGURATION (COMPETITION RUNNER · XAUUSD + BTCUSD + NDX100)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
@@ -108,6 +108,7 @@ ASSETS = {
         "tv_screener": "cfd",
         "yf_symbol": "GC=F",
         "smt_pair_name": "Silver (SI=F)",
+        "smt_yf_symbol": "SI=F",
         "decimals": 2,
         "contract_size": 100.0,      # HARD-LOCKED: 1.00 XAUUSD lot = $100 per $1.00 move
         "spread_cost": 0.35,
@@ -121,7 +122,8 @@ ASSETS = {
         "max_reachable_tp": 40.00,
         "min_lot": 0.01,
         "max_lot": 3.80,
-        "is_crypto": False
+        "is_crypto": False,
+        "is_index": False
     },
     "BTC/USD": {
         "mt5_name": "BTCUSD",
@@ -135,6 +137,7 @@ ASSETS = {
         "binance_symbol": "BTCUSDT",
         "yf_symbol": "BTC-USD",
         "smt_pair_name": "Ethereum (ETH)",
+        "smt_yf_symbol": "ETH-USD",
         "decimals": 2,
         "contract_size": 1.0,        # HARD-LOCKED: 1.00 BTCUSD lot = $1 per $1.00 move
         "spread_cost": 25.00,
@@ -148,7 +151,35 @@ ASSETS = {
         "max_reachable_tp": 3600.00,
         "min_lot": 0.01,
         "max_lot": 3.00,
-        "is_crypto": True
+        "is_crypto": True,
+        "is_index": False
+    },
+    "NDX100": {
+        "mt5_name": "NDX100",
+        "broker_symbol": "NDX100",
+        "symbol_aliases": ["NDX100", "NAS100", "US100", "USTEC", "NASDAQ100", "NDX", "NASDAQ"],
+        "title": "Nasdaq 100 / USD",
+        "cmd_keys": ["/ndx", "ndx", "/ndx100", "ndx100", "/nas100", "nas100"],
+        "tv_tickers": ["PEPPERSTONE:NAS100", "ICMARKETS:USTEC", "OANDA:NAS100USD", "CAPITALCOM:US100"],
+        "tv_screener": "cfd",
+        "yf_symbol": "NQ=F",
+        "smt_pair_name": "S&P 500 (ES=F)",
+        "smt_yf_symbol": "ES=F",
+        "decimals": 2,
+        "contract_size": 20.0,       # HARD-LOCKED: 1.00 NDX100 lot = $20 per 1.00 move ($0.20 per 0.01)
+        "spread_cost": 1.80,
+        "slip_cushion": 2.50,
+        "comm_per_lot": 1.00,
+        "min_sl_dist": 25.00,
+        "max_sl_dist": 120.00,
+        "min_sl_atr_mult": 1.50,
+        "sl_atr_buf": 0.45,
+        "min_tp_dist": 45.00,
+        "max_reachable_tp": 400.00,
+        "min_lot": 0.01,
+        "max_lot": 3.50,             # Safety rail (scales with 5% daily limit)
+        "is_crypto": False,
+        "is_index": True
     }
 }
 
@@ -317,7 +348,7 @@ def mt_resolve_symbol_spec(pair_key):
         "max_lot": min(vmax_broker, dyn_max_lot),
         "step": max(vstep, 0.01),
         "digits": digits,
-        "contract_size": info["contract_size"],  # ALWAYS LOCKED (100.0 Gold, 1.0 BTC)
+        "contract_size": info["contract_size"],  # ALWAYS LOCKED (100.0 Gold, 1.0 BTC, 20.0 NDX100)
         "matched": True
     }
 
@@ -1205,7 +1236,7 @@ def get_ict_killzone_and_macro(is_crypto=False):
     """
     ALL-SESSION TRADING ENABLED:
     No session timing blocks — trades whenever a valid setup forms
-    (only pauses Gold on weekends when the exchange itself is closed).
+    (only pauses Gold/NDX100 on weekends when the exchange itself is closed).
     """
     now_utc = utc_now()
     ny_dt   = to_ny(now_utc)
@@ -1239,7 +1270,7 @@ def get_ict_killzone_and_macro(is_crypto=False):
 
     in_macro  = (ny_min >= 50 or ny_min <= 10)
     macro_txt = "⚡ ACTIVE ICT MACRO" if in_macro else "Standby"
-    inst_w    = "24x5 Gold Flow" if not is_crypto else "24x7 Crypto Flow"
+    inst_w    = "24x5 Market Flow" if not is_crypto else "24x7 Crypto Flow"
 
     return {"active": True, "killzone": kz, "silver_bullet": sb, "macro": macro_txt, "inst_window": inst_w}
 
@@ -1441,6 +1472,16 @@ def get_synced_ohlc(pair_key):
             if info["is_crypto"]:
                 df_5m    = fetch_crypto_5m_ohlc("BTC-USD", "BTCUSDT", 450)
                 feed_src = "CRYPTO_ANCHORED"
+            elif info.get("is_index"):
+                df_5m    = fetch_twelvedata_5m("NDX", 450)
+                feed_src = "TWELVEDATA_ANCHORED"
+                if df_5m is None:
+                    try:
+                        raw      = yf.Ticker(info["yf_symbol"]).history(period="5d", interval="5m", auto_adjust=False)
+                        df_5m    = sanitize_df(raw)
+                        feed_src = "YF_ANCHORED"
+                    except Exception:
+                        df_5m = None
             else:
                 df_5m    = fetch_twelvedata_5m("XAU/USD", 450)
                 feed_src = "TWELVEDATA_ANCHORED"
@@ -1736,32 +1777,26 @@ def validate_candle_behavior(df_5m, atr, direction):
         prev_body_top = max(o1, cl1)
         c1_lower_wick = (min(o1, cl1) - l1) / rng1
 
-        # 1. Strong Momentum / Engulfing Close
         is_momentum = (
             cl0 > o0 and body_r >= 0.50 and close_pos >= 0.72 and cl0 > prev_body_top
         )
-        # 2A. Same-Color Sweep & Rejection Pinbar / Hammer
         is_same_pinbar = (
             cl0 >= o0 and rng0 >= atr * 0.65 and l0 < l1
             and lower_wick >= 0.35 and upper_wick <= 0.20 and close_pos >= 0.68
         )
-        # 2B. Opposite-Color Deep Hammer (huge lower rejection wick, tiny red body at top)
         is_opp_hammer = (
             cl0 < o0 and rng0 >= atr * 0.70 and l0 < l1
             and lower_wick >= 0.50 and upper_wick <= 0.15 and close_pos >= 0.70
         )
-        # 3. 2-Candle Sweep/Rejection + Bullish Follow-Through Breakout
         is_2bar_follow = (
             cl0 > o0 and ((l1 < l2) or (c1_lower_wick >= 0.32))
             and body_r >= 0.45 and close_pos >= 0.68 and cl0 > h1
         )
-        # 4. CISD / 60%+ Recovery of Opposing Bearish Candle
         is_cisd_recovery = (
             cl1 < o1 and body1 >= atr * 0.35 and cl0 > o0
             and body_r >= 0.50 and upper_wick <= 0.22 and close_pos >= 0.70
             and cl0 >= (cl1 + body1 * 0.60)
         )
-        # 5. Inside-Bar Coil Breakout
         is_inside_brk = (
             c1_inside and cl0 > o0 and body_r >= 0.50
             and upper_wick <= 0.22 and close_pos >= 0.72
@@ -1787,32 +1822,26 @@ def validate_candle_behavior(df_5m, atr, direction):
         prev_body_bot = min(o1, cl1)
         c1_upper_wick = (h1 - max(o1, cl1)) / rng1
 
-        # 1. Strong Momentum / Engulfing Close
         is_momentum = (
             cl0 < o0 and body_r >= 0.50 and close_pos <= 0.28 and cl0 < prev_body_bot
         )
-        # 2A. Same-Color Sweep & Rejection Shooting Star
         is_same_pinbar = (
             cl0 <= o0 and rng0 >= atr * 0.65 and h0 > h1
             and upper_wick >= 0.35 and lower_wick <= 0.20 and close_pos <= 0.32
         )
-        # 2B. Opposite-Color Deep Shooting Star (huge upper rejection wick, tiny green body at bottom)
         is_opp_star = (
             cl0 > o0 and rng0 >= atr * 0.70 and h0 > h1
             and upper_wick >= 0.50 and lower_wick <= 0.15 and close_pos <= 0.30
         )
-        # 3. 2-Candle Sweep/Rejection + Bearish Follow-Through Breakdown
         is_2bar_follow = (
             cl0 < o0 and ((h1 > h2) or (c1_upper_wick >= 0.32))
             and body_r >= 0.45 and close_pos <= 0.32 and cl0 < l1
         )
-        # 4. CISD / 60%+ Recovery of Opposing Bullish Candle
         is_cisd_recovery = (
             cl1 > o1 and body1 >= atr * 0.35 and cl0 < o0
             and body_r >= 0.50 and lower_wick <= 0.22 and close_pos <= 0.30
             and cl0 <= (cl1 - body1 * 0.60)
         )
-        # 5. Inside-Bar Coil Breakdown
         is_inside_brk = (
             c1_inside and cl0 < o0 and body_r >= 0.50
             and lower_wick <= 0.22 and close_pos <= 0.28
@@ -1843,8 +1872,9 @@ def fetch_live_smt_divergence(pair_key, df_5m):
     if info["is_crypto"]:
         corr_df = fetch_crypto_5m_ohlc("ETH-USD", "ETHUSDT", 120)
     else:
+        smt_sym = info.get("smt_yf_symbol", "SI=F")
         try:
-            corr_df = sanitize_df(yf.Ticker("SI=F").history(period="2d", interval="5m", auto_adjust=False), min_bars=25)
+            corr_df = sanitize_df(yf.Ticker(smt_sym).history(period="2d", interval="5m", auto_adjust=False), min_bars=25)
         except Exception:
             corr_df = None
 
@@ -2048,7 +2078,10 @@ def compute_amt_value_area(df_5m, decimals=2):
 
 def refresh_optional_context_bg(pair_key, spot, df_5m):
     now_ts = time.time()
-    if ASSETS[pair_key]["is_crypto"]:
+    info = ASSETS[pair_key]
+    if info.get("is_index"):
+        return
+    if info["is_crypto"]:
         if (now_ts - btc_micro_cache["ts"]) < 90:
             return
         def _btc_job():
@@ -2308,7 +2341,12 @@ def build_full_master_snapshot(pair_key):
     smt    = f_smt.result()
     ict    = compute_master_ict(df_5m, df_15m, spot, dec, info["is_crypto"], smt, smc)
     atr_5m = max(compute_atr(df_5m, 14), info["min_sl_dist"] * 0.20)
-    extra  = btc_micro_cache["data"] if info["is_crypto"] else macro_cache["data"]
+    if info["is_crypto"]:
+        extra = btc_micro_cache["data"]
+    elif info.get("is_index"):
+        extra = {"score": 0, "label": "⚪ Index Flow"}
+    else:
+        extra = macro_cache["data"]
 
     return {
         "pair_key": pair_key, "info": info, "feed_src": feed_src,
@@ -2752,19 +2790,27 @@ def send_why_report():
     sync_broker_account_and_positions()
     avail, r_mode = get_dynamic_competition_risk()
     daily_limit, _, _, scale = get_dynamic_daily_limits()
-    lines = ["🔎 <b>LIVE SCANNER DIAGNOSTIC (/why)</b>\n"]
+    lines = ["🔎 <b>LIVE SCANNER DIAGNOSTIC (/why)</b>"]
     for p_key, p_info in ASSETS.items():
         snap = build_full_master_snapshot(p_key)
         if snap is None:
-            lines.append(f"• <b>{p_info['mt5_name']}:</b> Data fetch pending")
+            lines.append(
+                f"\n• <b>{p_info['mt5_name']}</b>\n"
+                f"  └ <b>Status:</b> Data fetch pending"
+            )
             continue
         _, reason = evaluate_master_smc_ict_signal(snap, max(avail, round(BASE_RISK_USD * scale, 2)))
         last_skip_reason[p_key] = reason
         lines.append(
-            f"• <b>{p_info['mt5_name']}</b> (<code>{fmt(snap['spot'], p_info['decimals'])}</code> | 1H:{snap['smc']['h1_bias']}/15M:{snap['smc']['m15_bias']} | ATR: <code>{fmt(snap['atr_5m'], p_info['decimals'])}</code>)\n"
+            f"\n• <b>{p_info['mt5_name']}</b> — <code>{fmt(snap['spot'], p_info['decimals'])}</code>\n"
+            f"  ├ <b>Bias:</b> 1H <code>{snap['smc']['h1_bias']}</code> | 15M <code>{snap['smc']['m15_bias']}</code> | <b>ATR:</b> <code>{fmt(snap['atr_5m'], p_info['decimals'])}</code>\n"
             f"  └ <b>Status:</b> {esc(reason)}"
         )
-    lines.append(f"\n🛡️ <b>Risk Mode:</b> {esc(r_mode)} (Avail: <code>${avail:,.0f}</code> | 5% Limit: <code>${daily_limit:,.0f}</code>) | 🕒 {ist_now().strftime('%I:%M %p IST')}")
+    lines.append(
+        f"\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"🛡️ <b>Risk Mode:</b> {esc(r_mode)}\n"
+        f"💰 <b>Avail:</b> <code>${avail:,.0f}</code> | <b>5% Limit:</b> <code>${daily_limit:,.0f}</code> | 🕒 {ist_now().strftime('%I:%M %p IST')}"
+    )
     send_tg_message("\n".join(lines))
 
 def send_backtest_summary():
@@ -2773,6 +2819,7 @@ def send_backtest_summary():
     daily_limit, _, _, _ = get_dynamic_daily_limits()
     g_bt = run_walkforward_backtest("XAU/USD")
     b_bt = run_walkforward_backtest("BTC/USD")
+    n_bt = run_walkforward_backtest("NDX100")
 
     def _fmt_bt(name, r):
         if not r:
@@ -2786,6 +2833,7 @@ def send_backtest_summary():
         f"🧪 <b>Recent 5M Walk-Forward Sim (2.6R Runner + 3-Stage Trail):</b>\n"
         f"{_fmt_bt('XAUUSD', g_bt)}\n"
         f"{_fmt_bt('BTCUSD', b_bt)}\n"
+        f"{_fmt_bt('NDX100', n_bt)}\n"
         f"<i>(Past 5M simulation is illustrative only.)</i>"
     )
     send_tg_message(msg)
@@ -2797,26 +2845,33 @@ def send_status():
     acct   = mt_check_account()
     xau_sp = mt_resolve_symbol_spec("XAU/USD")
     btc_sp = mt_resolve_symbol_spec("BTC/USD")
+    ndx_sp = mt_resolve_symbol_spec("NDX100")
     xau_q  = mt_get_live_quote(xau_sp["symbol"], ASSETS["XAU/USD"]["spread_cost"])
     btc_q  = mt_get_live_quote(btc_sp["symbol"], ASSETS["BTC/USD"]["spread_cost"])
+    ndx_q  = mt_get_live_quote(ndx_sp["symbol"], ASSETS["NDX100"]["spread_cost"])
     xau_qt = f"{xau_q['bid']:,.2f}/{xau_q['ask']:,.2f} ({xau_q['source']})" if xau_q else "❌ N/A"
     btc_qt = f"{btc_q['bid']:,.2f}/{btc_q['ask']:,.2f} ({btc_q['source']})" if btc_q else "❌ N/A"
+    ndx_qt = f"{ndx_q['bid']:,.2f}/{ndx_q['ask']:,.2f} ({ndx_q['source']})" if ndx_q else "❌ N/A"
     open_s = ", ".join([f"{t['mt5_name']} {t['direction']} {t['lot']}L (Risk ${t.get('risk_usd', 0):,.0f})" for t in open_trades]) or "None"
 
     msg = (
-        f"⚡ <b>COMPETITION RUNNER BOT STATUS (5-PATTERN CANDLE ENGINE)</b>\n\n"
+        f"⚡ <b>COMPETITION RUNNER BOT STATUS (XAU + BTC + NDX100)</b>\n\n"
         f"🤖 <b>Match-Trader:</b> <b>{esc(acct['status'])}</b>\n"
-        f"📡 <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
-        f"🕒 <b>Sessions:</b> All Sessions Active (Gold 24x5 · BTC 24x7)\n"
-        f"🔒 <b>Scaled Max Lots ({scale:.2f}x):</b> XAU <code>{xau_sp['max_lot']:.2f}L</code> | BTC <code>{btc_sp['max_lot']:.2f}L</code>\n"
-        f"🧭 <b>Bias & Candle Rules:</b> 1H+15M Aligned Only · {OPPOSITE_DIR_LOCK_MIN}m Anti-Flip · 5 Candle Confirmations\n"
+        f"📡 <b>Live Quotes:</b>\n"
+        f"  • XAU (<code>{esc(xau_sp['symbol'])}</code>): <code>{esc(xau_qt)}</code>\n"
+        f"  • BTC (<code>{esc(btc_sp['symbol'])}</code>): <code>{esc(btc_qt)}</code>\n"
+        f"  • NDX (<code>{esc(ndx_sp['symbol'])}</code>): <code>{esc(ndx_qt)}</code>\n\n"
+        f"🕒 <b>Sessions:</b> All Sessions Active (Gold &amp; NDX 24x5 · BTC 24x7)\n"
+        f"🔒 <b>Scaled Max Lots ({scale:.2f}x):</b> XAU <code>{xau_sp['max_lot']:.2f}L</code> | BTC <code>{btc_sp['max_lot']:.2f}L</code> | NDX <code>{ndx_sp['max_lot']:.2f}L</code>\n"
+        f"🧭 <b>Bias &amp; Candle Rules:</b> 1H+15M Aligned Only · {OPPOSITE_DIR_LOCK_MIN}m Anti-Flip · 5 Candle Confirmations\n"
         f"🛡️ <b>Risk Engine:</b> <b>{esc(r_mode)}</b> (Next Cap: <code>${avail_risk:,.0f}</code>)\n"
         f"💰 <b>Real Equity:</b> <code>${broker_equity:,.2f}</code> (Overall: <code>${total_pnl:+,.2f}</code> / -$10,000)\n"
         f"📉 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -${daily_limit:,.0f} (Hard Lock: -${daily_lock:,.0f})\n"
-        f"📂 <b>Synced Open Tickets ({len(open_trades)}):</b> {esc(open_s)}\n"
+        f"📂 <b>Synced Open Tickets ({len(open_trades)}):</b> {esc(open_s)}\n\n"
         f"🔎 <b>Gold:</b> {esc(last_skip_reason.get('XAU/USD', 'Scanning'))}\n"
-        f"🔎 <b>BTC:</b> {esc(last_skip_reason.get('BTC/USD', 'Scanning'))}\n\n"
-        f"⚡ Commands: <code>/gold</code>, <code>/btc</code>, <code>/why</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/status</code>"
+        f"🔎 <b>BTC:</b> {esc(last_skip_reason.get('BTC/USD', 'Scanning'))}\n"
+        f"🔎 <b>NDX100:</b> {esc(last_skip_reason.get('NDX100', 'Scanning'))}\n\n"
+        f"⚡ Commands: <code>/gold</code>, <code>/btc</code>, <code>/ndx</code>, <code>/why</code>, <code>/smc</code>, <code>/ict</code>, <code>/backtest</code>, <code>/status</code>"
     )
     send_tg_message(msg)
 
@@ -2860,11 +2915,14 @@ def check_commands():
                 sync_broker_account_and_positions(startup=True)
                 send_tg_message(f"✅ <b>Re-synced cleanly with Match-Trader (Equity: ${broker_equity:,.2f}, Open: {len(open_trades)}).</b>")
             elif txt in ["/all", "all"]:
-                send_analysis_report("XAU/USD", "ALL"); send_analysis_report("BTC/USD", "ALL")
+                for p_key in ASSETS:
+                    send_analysis_report(p_key, "ALL")
             elif txt in ["/smc", "smc"]:
-                send_analysis_report("XAU/USD", "SMC"); send_analysis_report("BTC/USD", "SMC")
+                for p_key in ASSETS:
+                    send_analysis_report(p_key, "SMC")
             elif txt in ["/ict", "ict"]:
-                send_analysis_report("XAU/USD", "ICT"); send_analysis_report("BTC/USD", "ICT")
+                for p_key in ASSETS:
+                    send_analysis_report(p_key, "ICT")
             else:
                 for p_key, p_info in ASSETS.items():
                     if txt in p_info["cmd_keys"]:
@@ -3040,7 +3098,7 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res, risk_mode), buf)
 
 if __name__ == "__main__":
-    print("Starting All-Sessions 5-Pattern Candle Competition Runner Bot...", flush=True)
+    print("Starting XAUUSD + BTCUSD + NDX100 Competition Runner Bot...", flush=True)
     flush_old_updates()
     load_local_state()
     sync_broker_account_and_positions(startup=True)
@@ -3048,22 +3106,28 @@ if __name__ == "__main__":
     acct_check = mt_check_account()
     xau_sp     = mt_resolve_symbol_spec("XAU/USD")
     btc_sp     = mt_resolve_symbol_spec("BTC/USD")
+    ndx_sp     = mt_resolve_symbol_spec("NDX100")
     xau_q      = mt_get_live_quote(xau_sp["symbol"], ASSETS["XAU/USD"]["spread_cost"])
     btc_q      = mt_get_live_quote(btc_sp["symbol"], ASSETS["BTC/USD"]["spread_cost"])
+    ndx_q      = mt_get_live_quote(ndx_sp["symbol"], ASSETS["NDX100"]["spread_cost"])
     xau_qt     = f"{xau_q['bid']:,.2f}/{xau_q['ask']:,.2f} ({xau_q['source']})" if xau_q else "❌ N/A"
     btc_qt     = f"{btc_q['bid']:,.2f}/{btc_q['ask']:,.2f} ({btc_q['source']})" if btc_q else "❌ N/A"
+    ndx_qt     = f"{ndx_q['bid']:,.2f}/{ndx_q['ask']:,.2f} ({ndx_q['source']})" if ndx_q else "❌ N/A"
     avail_r, r_mode = get_dynamic_competition_risk()
     daily_limit, daily_lock, _, scale = get_dynamic_daily_limits()
 
     send_tg_message(
-        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (5-PATTERN CANDLE ENGINE)</b>\n"
+        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (XAUUSD + BTCUSD + NDX100)</b>\n"
         f"• <b>Match-Trader:</b> {esc(acct_check['status'])}\n"
-        f"• <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
-        "• <b>Sessions:</b> All Sessions ON (Gold 24x5 · BTC 24x7 · No Session Block)\n"
+        f"• <b>Live Quotes:</b>\n"
+        f"  ├ XAU (<code>{esc(xau_sp['symbol'])}</code>): <code>{esc(xau_qt)}</code>\n"
+        f"  ├ BTC (<code>{esc(btc_sp['symbol'])}</code>): <code>{esc(btc_qt)}</code>\n"
+        f"  └ NDX (<code>{esc(ndx_sp['symbol'])}</code>): <code>{esc(ndx_qt)}</code>\n"
+        "• <b>Sessions:</b> All Sessions ON (Gold &amp; NDX 24x5 · BTC 24x7)\n"
         f"• <b>Candle Engine:</b> Momentum/Engulfing · Sweep Hammer/Star · 2-Bar Follow-Through · 60% CISD · Inside-Bar Breakout\n"
         f"• <b>5% Dynamic Scaling ({scale:.2f}x):</b> Daily Limit <code>-${daily_limit:,.0f}</code> | Lock <code>-${daily_lock:,.0f}</code> | Next Risk <code>${avail_r:,.0f}</code>\n"
         f"• <b>Synced Open:</b> {len(open_trades)} | <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> | <b>Mode:</b> {esc(r_mode)}\n"
-        "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>"
+        "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>, <code>/ndx</code>"
     )
 
     start_ts  = time.time()
