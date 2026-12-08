@@ -56,7 +56,7 @@ TELEGRAM_SESSION.headers.update({
 EXECUTOR = ThreadPoolExecutor(max_workers=10)
 
 # =====================================================================
-# 1. CONFIGURATION (COMPETITION RUNNER · AUTO SPLIT + REAL DAILY PNL)
+# 1. CONFIGURATION (COMPETITION RUNNER · ALL SESSIONS + STRICT BIAS)
 # =====================================================================
 BOT_TOKEN          = os.getenv("BOT_TOKEN") or "YOUR_TELEGRAM_BOT_TOKEN"
 CHAT_ID            = os.getenv("CHAT_ID") or "5610520408"
@@ -81,6 +81,7 @@ OVERALL_MAX_LOSS_USD    = 10000.0
 OVERALL_HARD_LOCK       = 8200.0   # Stops trading at -$8,200 overall loss
 MAX_SPLIT_TICKETS       = 3        # Initial fill + up to 2 top-up tickets if per-ticket cap hit
 FREE_MARGIN_BUF_PCT     = 0.18     # Always keep at least 18% of equity free after top-ups
+OPPOSITE_DIR_LOCK_MIN   = 120      # Blocks instant BUY<->SELL flip after a trade for 120 mins
 
 # Asymmetric Competition Reward & 3-Stage Runner Trailing
 MIN_RR_RATIO         = 1.80
@@ -152,17 +153,19 @@ ASSETS = {
 }
 
 # Caches & Runtime State
-ohlc_cache           = {}
-smt_cache            = {}
-mt_symbol_cache      = {"ts": 0.0, "items": []}
-mt_route_cache       = {"quote_idx": None, "candle_idx": None, "closed_idx": None}
-macro_cache          = {"ts": 0.0, "data": {"tnx_chg": 0.0, "dxy_chg": 0.0, "jpy_chg": 0.0, "efp_basis": 0.0, "score": 0, "label": "⚪ Syncing"}}
-btc_micro_cache      = {"ts": 0.0, "data": {"cb_premium_usd": 0.0, "funding_pct": 0.0, "oi_change_pct": 0.0, "oi_matrix": "⚪ Syncing", "score": 0}}
-news_cache           = {"ts": 0.0, "events": []}
-last_signal_candle   = {k: None for k in ASSETS}
-last_skip_reason     = {k: "Initializing scanner..." for k in ASSETS}
-pair_cooldown_until  = {k: datetime.min.replace(tzinfo=timezone.utc) for k in ASSETS}
-last_update_id       = 0
+ohlc_cache              = {}
+smt_cache               = {}
+mt_symbol_cache         = {"ts": 0.0, "items": []}
+mt_route_cache          = {"quote_idx": None, "candle_idx": None, "closed_idx": None}
+macro_cache             = {"ts": 0.0, "data": {"tnx_chg": 0.0, "dxy_chg": 0.0, "jpy_chg": 0.0, "efp_basis": 0.0, "score": 0, "label": "⚪ Syncing"}}
+btc_micro_cache         = {"ts": 0.0, "data": {"cb_premium_usd": 0.0, "funding_pct": 0.0, "oi_change_pct": 0.0, "oi_matrix": "⚪ Syncing", "score": 0}}
+news_cache              = {"ts": 0.0, "events": []}
+last_signal_candle      = {k: None for k in ASSETS}
+last_skip_reason        = {k: "Initializing scanner..." for k in ASSETS}
+pair_cooldown_until     = {k: datetime.min.replace(tzinfo=timezone.utc) for k in ASSETS}
+last_trade_dir          = {k: None for k in ASSETS}
+opposite_dir_lock_until = {k: datetime.min.replace(tzinfo=timezone.utc) for k in ASSETS}
+last_update_id          = 0
 
 broker_equity        = STARTING_CAPITAL_USD
 broker_balance       = STARTING_CAPITAL_USD
@@ -799,14 +802,7 @@ def _submit_single_mt_order(broker_symbol, direction, try_vol, final_sl, final_t
 
 def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, risk_budget_usd, dec=2, comment="MasterBot"):
     """
-    HARD-LOCKED BROKER EXECUTION WITH FINER STEP-DOWN + MARGIN-AWARE AUTO SPLIT-ORDER:
-    1. Live Match-Trader Bid/Ask verification & anti-chase guard.
-    2. Exact floor lot for target risk cap (hard-locked contract_size: Gold=100, BTC=1).
-    3. Finer step-down ladder so BTC doesn't plunge unnecessarily far on rejects.
-    4. After Ticket 1 fills, reads live Free Margin to measure real margin/lot:
-       - If stepped down due to per-ticket cap (or partial margin room remains),
-         automatically sends up to 2 safe top-up tickets (keeping >= 18% equity free).
-       - Logs exact first rejection reason + measured margin usage for Telegram transparency.
+    HARD-LOCKED BROKER EXECUTION WITH FINER STEP-DOWN + MARGIN-AWARE AUTO SPLIT-ORDER.
     """
     info = ASSETS[pair_key]
     empty_res = {"ok": False, "status": "", "tickets": [], "total_lot": 0.0, "total_risk": 0.0, "broker_entry": None, "sl": None, "tp": None, "exec_note": ""}
@@ -858,12 +854,10 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
             break
         start_vol = next_v
 
-    # Snapshot free margin BEFORE Ticket 1 so we can measure real broker margin/lot
     acct_pre  = mt_check_account()
     fm_before = acct_pre.get("free_margin")
     eq_pre    = acct_pre.get("equity") or broker_equity
 
-    # Finer step-down ladder so we stay close to the broker's real maximum lot
     multipliers      = [1.0, 0.80, 0.64, 0.50, 0.40, 0.30, 0.22, 0.15, 0.08, 0.0]
     tried_vols       = []
     first_reject_msg = ""
@@ -916,7 +910,6 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     if first_reject_msg:
         exec_notes.append(first_reject_msg)
 
-    # MARGIN-AWARE AUTO SPLIT-ORDER TOP-UP (when stepped down significantly below target lot)
     vol_1 = float(ticket_1["lot"])
     if step_idx_hit > 0 and vol_1 < (start_vol * 0.85):
         acct_post = mt_check_account()
@@ -929,7 +922,6 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
         if margin_used_1 is not None and fm_after is not None:
             exec_notes.append(f"Mgn: ${margin_used_1:,.0f} used | ${fm_after:,.0f} free")
 
-        # Safety check: If crypto margin/lot looks abnormally huge (>1.3x notional -> broker multiplier may be >1), pause top-up
         suspicious_mult = bool(info["is_crypto"] and margin_per_lot is not None and margin_per_lot > (ticket_1["entry"] * 1.30))
         if suspicious_mult:
             exec_notes.append(f"⚠️ High Mgn/Lot (${margin_per_lot:,.0f}/L) — Split paused for safety")
@@ -948,10 +940,8 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
                 if max_by_risk is None:
                     break
 
-                # Cap each top-up at vol_1 so we respect any per-ticket max lot cap
                 cand_topup = min(rem_vol_needed, max_by_risk, vol_1)
 
-                # Respect real measured broker margin + keep >= 18% equity free
                 if fm_cur is not None and margin_per_lot is not None:
                     min_free_reserve = max(eq_now * FREE_MARGIN_BUF_PCT, 12000.0)
                     usable_fm        = max(0.0, fm_cur - min_free_reserve)
@@ -964,7 +954,6 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
                 if topup_vol is None or topup_vol < max(vmin, start_vol * 0.10):
                     break
 
-                # Refresh quote briefly to ensure price hasn't run away before split fill
                 q_now = mt_get_live_quote(broker_symbol, fallback_spread=info["spread_cost"])
                 cur_ent = round(q_now["ask"] if direction.upper() == "BUY" else q_now["bid"], p_dec) if q_now else ticket_1["entry"]
                 adv_mv  = (cur_ent - ticket_1["entry"]) if direction.upper() == "BUY" else (ticket_1["entry"] - cur_ent)
@@ -972,7 +961,6 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
                     exec_notes.append("Split skipped: price moved")
                     break
 
-                # Try full topup_vol, then 0.65x once if rejected
                 top_ok = None
                 for tv_m in (1.0, 0.65):
                     tv = mt_floor_volume(topup_vol * tv_m, vmin, vmax, vstep)
@@ -1020,7 +1008,7 @@ def mt_open_market_order(pair_key, direction, signal_entry, sl_dist, tp_dist, ri
     }
 
 # =====================================================================
-# 3. REAL BROKER STATE SYNC (FIXED DAILY PNL + MULTI-TICKET RECONCILE)
+# 3. REAL BROKER STATE SYNC (FIXED DAILY PNL + ANTI-FLIP STATE)
 # =====================================================================
 def save_local_state():
     try:
@@ -1029,7 +1017,9 @@ def save_local_state():
             "day_start_equity": day_start_equity,
             "trades_today": trades_today,
             "losses_today": losses_today,
-            "open_trades": open_trades
+            "open_trades": open_trades,
+            "last_trade_dir": last_trade_dir,
+            "opposite_dir_lock_until": {k: v.isoformat() for k, v in opposite_dir_lock_until.items()}
         }
         with open(STATE_JSON_PATH, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1049,6 +1039,18 @@ def load_local_state():
             losses_today     = int(st.get("losses_today", 0))
         if isinstance(st.get("open_trades"), list):
             open_trades = st["open_trades"]
+        if isinstance(st.get("last_trade_dir"), dict):
+            for k in ASSETS:
+                if k in st["last_trade_dir"]:
+                    last_trade_dir[k] = st["last_trade_dir"][k]
+        if isinstance(st.get("opposite_dir_lock_until"), dict):
+            for k in ASSETS:
+                raw_t = st["opposite_dir_lock_until"].get(k)
+                if raw_t:
+                    try:
+                        opposite_dir_lock_until[k] = datetime.fromisoformat(raw_t).astimezone(timezone.utc)
+                    except Exception:
+                        pass
     except Exception:
         pass
 
@@ -1114,7 +1116,9 @@ def sync_broker_account_and_positions(startup=False):
         pid = str(tr.get("mt_position_id") or "")
         if pid and pid not in live_by_id:
             open_trades.remove(tr)
-            pair_cooldown_until[tr["pair_key"]] = utc_now() + timedelta(minutes=8)
+            pair_cooldown_until[tr["pair_key"]]     = utc_now() + timedelta(minutes=8)
+            last_trade_dir[tr["pair_key"]]          = tr.get("direction")
+            opposite_dir_lock_until[tr["pair_key"]] = utc_now() + timedelta(minutes=OPPOSITE_DIR_LOCK_MIN)
             send_tg_message(
                 f"📌 <b>POSITION CLOSED ON MATCH-TRADER — {esc(tr['mt5_name'])} ({tr['lot']:.2f}L)</b>\n"
                 f"💰 <b>Live Equity:</b> <code>${broker_equity:,.2f}</code> | <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code>"
@@ -1144,6 +1148,7 @@ def sync_broker_account_and_positions(startup=False):
         risk_u  = round((sl_dist * vol * c_size) + (vol * info["comm_per_lot"]), 2)
         be_already = (dir_s == "BUY" and sl_px >= entry) or (dir_s == "SELL" and sl_px > 0 and sl_px <= entry)
 
+        last_trade_dir[pk] = dir_s
         open_trades.append({
             "pair_key": pk,
             "mt5_name": info["mt5_name"],
@@ -1170,7 +1175,7 @@ def sync_broker_account_and_positions(startup=False):
     save_local_state()
 
 # =====================================================================
-# 4. TIMEZONE, LONDON + NY SESSIONS & NEWS FILTER
+# 4. TIMEZONE, ALL-SESSION ACTIVE (NO TIMING RESTRICTIONS) & NEWS FILTER
 # =====================================================================
 def utc_now():
     return datetime.now(timezone.utc)
@@ -1197,6 +1202,11 @@ def is_gold_market_open():
     return True
 
 def get_ict_killzone_and_macro(is_crypto=False):
+    """
+    ALL-SESSION TRADING ENABLED:
+    No session timing blocks — trades whenever a valid setup forms
+    (only pauses Gold on weekends when the exchange itself is closed).
+    """
     now_utc = utc_now()
     ny_dt   = to_ny(now_utc)
     ny_hr   = ny_dt.hour + ny_dt.minute / 60.0
@@ -1206,17 +1216,17 @@ def get_ict_killzone_and_macro(is_crypto=False):
         return {"active": False, "killzone": "Weekend Closed", "silver_bullet": "Inactive", "macro": "Standby", "inst_window": "Weekend Closed"}
 
     if 2.0 <= ny_hr < 6.0:
-        kz, kz_active = "🔥 London Session (02:00–06:00 NY)", True
+        kz = "🔥 London Session (02:00–06:00 NY)"
     elif 8.0 <= ny_hr < 12.0:
-        kz, kz_active = "🔥 NY AM Session (08:00–12:00 NY)", True
+        kz = "🔥 NY AM Session (08:00–12:00 NY)"
     elif 13.5 <= ny_hr < 16.0:
-        kz, kz_active = "🟢 NY PM Session (13:30–16:00 NY)", True
+        kz = "🟢 NY PM Session (13:30–16:00 NY)"
     elif 12.0 <= ny_hr < 13.5:
-        kz, kz_active = "⏸️ NY Lunch (No Trade)", False
+        kz = "🟡 NY Lunch (Active)"
     elif 20.0 <= ny_hr or ny_hr < 2.0:
-        kz, kz_active = "🚫 Asian Session (Disabled)", False
+        kz = "🌏 Asian Session (Active)"
     else:
-        kz, kz_active = "⏸️ Off-Session (Waiting London/NY)", False
+        kz = "🌐 All-Session Active"
 
     if 3.0 <= ny_hr < 4.0:
         sb = "🎯 London Silver Bullet"
@@ -1227,11 +1237,11 @@ def get_ict_killzone_and_macro(is_crypto=False):
     else:
         sb = "Inactive"
 
-    in_macro  = (ny_min >= 50 or ny_min <= 10) and (2.0 <= ny_hr <= 5.5 or 8.5 <= ny_hr <= 11.5 or 13.5 <= ny_hr <= 15.5)
+    in_macro  = (ny_min >= 50 or ny_min <= 10)
     macro_txt = "⚡ ACTIVE ICT MACRO" if in_macro else "Standby"
-    inst_w    = "London/NY Liquidity" if not is_crypto else "US Spot / Crypto Flow"
+    inst_w    = "24x5 Gold Flow" if not is_crypto else "24x7 Crypto Flow"
 
-    return {"active": kz_active, "killzone": kz, "silver_bullet": sb, "macro": macro_txt, "inst_window": inst_w}
+    return {"active": True, "killzone": kz, "silver_bullet": sb, "macro": macro_txt, "inst_window": inst_w}
 
 def is_usd_news_clear():
     now_ts = time.time()
@@ -1500,7 +1510,7 @@ def detect_swings(df, left=2, right=2):
     return sw_h, sw_l
 
 # =====================================================================
-# 7. BALANCED SMC + ICT + NON-BLOCKING CONTEXT ENGINES
+# 7. BALANCED SMC + ICT + STRICT BIAS & CANDLE BEHAVIOR ENGINES
 # =====================================================================
 def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     atr_15m = max(compute_atr(df_15m, 14), 1e-6)
@@ -1533,19 +1543,31 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     ema50_1h = float(sub_1h["Close"].ewm(span=50, adjust=False).mean().iloc[-1])
     c1h      = float(sub_1h["Close"].iloc[-1])
 
+    # Strict 1H Bias: Price + Structure/EMA must agree without conflicting swings
     if len(sw1h_h) >= 2 and len(sw1h_l) >= 2:
         hh = sw1h_h[-1]["price"] > sw1h_h[-2]["price"]
         hl = sw1h_l[-1]["price"] > sw1h_l[-2]["price"]
         lh = sw1h_h[-1]["price"] < sw1h_h[-2]["price"]
         ll = sw1h_l[-1]["price"] < sw1h_l[-2]["price"]
-        if (hh and hl) or (c1h > ema20_1h and ema20_1h > ema50_1h):
+        if c1h > ema20_1h and ((hh and hl) or (ema20_1h > ema50_1h and c1h > ema50_1h)) and not (lh and ll):
             h1_bias = "BULLISH"
-        elif (lh and ll) or (c1h < ema20_1h and ema20_1h < ema50_1h):
+        elif c1h < ema20_1h and ((lh and ll) or (ema20_1h < ema50_1h and c1h < ema50_1h)) and not (hh and hl):
             h1_bias = "BEARISH"
         else:
             h1_bias = "RANGING"
     else:
-        h1_bias = "BULLISH" if c1h >= ema20_1h else "BEARISH"
+        if c1h > ema20_1h and ema20_1h >= ema50_1h:
+            h1_bias = "BULLISH"
+        elif c1h < ema20_1h and ema20_1h <= ema50_1h:
+            h1_bias = "BEARISH"
+        else:
+            h1_bias = "RANGING"
+
+    # 15M Bias Alignment Check (must agree with 1H Bias before trading)
+    sub_15_bias = df_15m.iloc[:-1] if len(df_15m) > 22 else df_15m
+    ema20_15m   = float(sub_15_bias["Close"].ewm(span=20, adjust=False).mean().iloc[-1])
+    c15         = float(sub_15_bias["Close"].iloc[-1])
+    m15_bias    = "BULLISH" if c15 > ema20_15m else "BEARISH"
 
     in_bull_ote = (bull_ote_lo <= spot <= bull_ote_hi) or in_intra_bull_ote
     in_bear_ote = (bear_ote_lo <= spot <= bear_ote_hi) or in_intra_bear_ote
@@ -1654,7 +1676,7 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
     sw15_below = max([x["price"] for x in sw15_l if x["price"] < spot], default=None)
 
     return {
-        "h1_bias": h1_bias, "ltf_bias": ltf_bias, "ltf_event": ltf_event,
+        "h1_bias": h1_bias, "m15_bias": m15_bias, "ltf_bias": ltf_bias, "ltf_event": ltf_event,
         "ltf_broke_up": ltf_broke_up, "ltf_broke_down": ltf_broke_down,
         "idm_sweep_bull": idm_sweep_bull, "idm_sweep_bear": idm_sweep_bear, "idm_sweep_txt": idm_sweep_txt,
         "dr_high": dr_high, "dr_low": dr_low, "eq_50": eq_50, "pos_pct": pos_pct, "pd_zone": pd_zone,
@@ -1668,6 +1690,65 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
         "sw15_above": round(sw15_above, dec) if sw15_above else None,
         "sw15_below": round(sw15_below, dec) if sw15_below else None
     }
+
+def validate_candle_behavior(df_5m, atr, direction):
+    """
+    STRICT 5M CANDLE BEHAVIOR CONFIRMATION:
+    Blocks tiny choppy/indecisive candles and requires genuine price-action confirmation:
+    1) Strong Momentum / Engulfing Close beyond previous candle body, OR
+    2) Clean Liquidity Sweep + Rejection Pinbar closing strongly in bias direction.
+    """
+    c0 = df_5m.iloc[-2]
+    c1 = df_5m.iloc[-3]
+
+    o0, h0, l0, cl0 = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
+    o1, h1, l1, cl1 = float(c1["Open"]), float(c1["High"]), float(c1["Low"]), float(c1["Close"])
+
+    rng0       = max(h0 - l0, 1e-9)
+    body0      = abs(cl0 - o0)
+    body_r     = body0 / rng0
+    close_pos  = (cl0 - l0) / rng0
+    upper_wick = (h0 - max(o0, cl0)) / rng0
+    lower_wick = (min(o0, cl0) - l0) / rng0
+
+    if rng0 < (atr * 0.55):
+        return False, f"Candle Behavior: Chhoti/choppy candle ({rng0/atr:.2f}x ATR < 0.55x)"
+    if rng0 > (atr * 2.60):
+        return False, f"Climax spike candle ({rng0/atr:.1f}x ATR — trap avoid)"
+
+    if direction == "BUY":
+        if cl0 <= o0:
+            return False, "Candle Behavior: Waiting bullish confirmation candle"
+        if upper_wick > 0.25:
+            return False, f"Candle Behavior: Upper rejection wick ({upper_wick*100:.0f}%) — BUY skip"
+
+        prev_body_top = max(o1, cl1)
+        is_momentum   = (body_r >= 0.50 and close_pos >= 0.72 and cl0 > prev_body_top)
+        is_pinbar_rej = (rng0 >= atr * 0.65 and l0 < l1 and lower_wick >= 0.35 and upper_wick <= 0.20 and close_pos >= 0.68)
+
+        if is_momentum:
+            return True, "Candle: Bullish Momentum/Engulfing Close"
+        if is_pinbar_rej:
+            return True, "Candle: Bullish Sweep & Rejection Pinbar"
+        return False, f"Candle Behavior: Weak BUY candle (body {body_r*100:.0f}%, no break above prev body)"
+
+    if direction == "SELL":
+        if cl0 >= o0:
+            return False, "Candle Behavior: Waiting bearish confirmation candle"
+        if lower_wick > 0.25:
+            return False, f"Candle Behavior: Lower rejection wick ({lower_wick*100:.0f}%) — SELL skip"
+
+        prev_body_bot = min(o1, cl1)
+        is_momentum   = (body_r >= 0.50 and close_pos <= 0.28 and cl0 < prev_body_bot)
+        is_pinbar_rej = (rng0 >= atr * 0.65 and h0 > h1 and upper_wick >= 0.35 and lower_wick <= 0.20 and close_pos <= 0.32)
+
+        if is_momentum:
+            return True, "Candle: Bearish Momentum/Engulfing Close"
+        if is_pinbar_rej:
+            return True, "Candle: Bearish Sweep & Rejection Pinbar"
+        return False, f"Candle Behavior: Weak SELL candle (body {body_r*100:.0f}%, no break below prev body)"
+
+    return False, "Candle Behavior: Invalid direction"
 
 def fetch_live_smt_divergence(pair_key, df_5m):
     cached = smt_cache.get(pair_key)
@@ -2153,47 +2234,61 @@ def build_full_master_snapshot(pair_key):
     }
 
 def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
-    info  = snap["info"]
-    dec   = info["decimals"]
-    df_5m = snap["df_5m"]
-    spot  = snap["spot"]
-    atr   = snap["atr_5m"]
-    smc   = snap["smc"]
-    ict   = snap["ict"]
-    amt   = snap["amt"]
-    extra = snap["extra"]
+    pair_key = snap["pair_key"]
+    info     = snap["info"]
+    dec      = info["decimals"]
+    df_5m    = snap["df_5m"]
+    spot     = snap["spot"]
+    atr      = snap["atr_5m"]
+    smc      = snap["smc"]
+    ict      = snap["ict"]
+    amt      = snap["amt"]
+    extra    = snap["extra"]
 
     if not ict["kz"]["active"]:
-        return None, f"Session OFF ({ict['kz']['killzone']})"
+        return None, f"Market Closed ({ict['kz']['killzone']})"
     news_ok, news_title = is_usd_news_clear()
     if not news_ok:
         return None, f"High-Impact USD News Guard ({news_title})"
+
+    # ==========================================================
+    # 1. STRICT DIRECTIONAL BIAS LOCK (NO RANGING, NO AGAINST-BIAS)
+    # ==========================================================
+    h1_bias  = smc["h1_bias"]
+    m15_bias = smc["m15_bias"]
+    if h1_bias == "RANGING":
+        return None, f"Bias Lock: 1H RANGING ({smc['pos_pct']:.0f}%) — no clear bias, trade skip"
+    if m15_bias != h1_bias:
+        return None, f"Bias Lock: 1H {h1_bias} vs 15M {m15_bias} mismatch — waiting aligned bias"
+
+    allowed_dir = "BUY" if h1_bias == "BULLISH" else "SELL"
+
+    # Anti-Flip Lock: prevents flipping BUY <-> SELL right after an SL/close
+    prev_dir = last_trade_dir.get(pair_key)
+    if prev_dir and prev_dir != allowed_dir and utc_now() < opposite_dir_lock_until[pair_key]:
+        rem_m = int((opposite_dir_lock_until[pair_key] - utc_now()).total_seconds() // 60) + 1
+        return None, f"Anti-Flip Lock: Pichhla {prev_dir} tha — {allowed_dir} {rem_m}m blocked"
+
+    # ==========================================================
+    # 2. STRICT 5M CANDLE BEHAVIOR CONFIRMATION
+    # ==========================================================
+    candle_ok, candle_msg = validate_candle_behavior(df_5m, atr, allowed_dir)
+    if not candle_ok:
+        return None, candle_msg
 
     c0 = df_5m.iloc[-2]
     o0, h0, l0, cl0 = float(c0["Open"]), float(c0["High"]), float(c0["Low"]), float(c0["Close"])
     rng0       = max(h0 - l0, 1e-9)
     body_r     = abs(cl0 - o0) / rng0
     close_pos  = (cl0 - l0) / rng0
-    upper_wick = (h0 - max(o0, cl0)) / rng0
-    lower_wick = (min(o0, cl0) - l0) / rng0
 
-    if body_r < 0.38:
-        return None, f"Weak 5M candle body ({body_r*100:.0f}% < 38%)"
-    if rng0 > (atr * 2.6):
-        return None, f"Climax spike candle ({rng0/atr:.1f}x ATR — trap avoid)"
-
-    h1_bias        = smc["h1_bias"]
-    is_ranging_rev = (h1_bias == "RANGING")
     in_sb_or_macro = (ict["kz"]["silver_bullet"] != "Inactive") or ("ACTIVE" in ict["kz"]["macro"])
     vwap_dist_atr  = (spot - amt["vwap"]) / max(atr, 1e-6)
 
     smc_triggers, smc_confirms = [], []
     ict_triggers, ict_confirms = [], []
-    direction = None
 
-    if cl0 > o0 and close_pos >= 0.56 and (h1_bias == "BULLISH" or (is_ranging_rev and smc["pos_pct"] <= 48.0)):
-        if upper_wick > 0.38:
-            return None, f"Trap Guard: Heavy upper wick ({upper_wick*100:.0f}%) — BUY skip"
+    if allowed_dir == "BUY":
         if smc["pos_pct"] > 84.0 and amt["state"] != "ACCEPT_ABOVE":
             return None, f"Extreme Premium ({smc['pos_pct']:.0f}%) — BUY skip"
         if extra.get("score", 0) <= -2:
@@ -2212,7 +2307,7 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 
         if smc["ltf_broke_up"]:
             smc_confirms.append(f"SMC: {smc['ltf_event']}")
-        if (smc["tapped_bull_poi"] or smc["tapped_bull_5m_ob"] or smc["idm_sweep_bull"]) and body_r >= 0.50 and close_pos >= 0.68:
+        if (smc["tapped_bull_poi"] or smc["tapped_bull_5m_ob"] or smc["idm_sweep_bull"]) and body_r >= 0.50 and close_pos >= 0.72:
             smc_confirms.append("SMC: Displacement Rejection from POI")
 
         if ict["sweep_bias"] == +1:
@@ -2228,13 +2323,10 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
             ict_confirms.append("ICT: Fresh 5M Bullish FVG (BISI)")
         if ict["bull_ifvg_fresh"]:
             ict_confirms.append("ICT: 5M Bullish Inverse FVG (IFVG)")
-        if (ict["sweep_bias"] == +1 or ict["tapped_bull_fvg"]) and body_r >= 0.50 and close_pos >= 0.68:
+        if (ict["sweep_bias"] == +1 or ict["tapped_bull_fvg"]) and body_r >= 0.50 and close_pos >= 0.72:
             ict_confirms.append("ICT: Strong Bullish Displacement")
-        direction = "BUY"
 
-    elif cl0 < o0 and close_pos <= 0.44 and (h1_bias == "BEARISH" or (is_ranging_rev and smc["pos_pct"] >= 52.0)):
-        if lower_wick > 0.38:
-            return None, f"Trap Guard: Heavy lower wick ({lower_wick*100:.0f}%) — SELL skip"
+    else:
         if smc["pos_pct"] < 16.0 and amt["state"] != "ACCEPT_BELOW":
             return None, f"Extreme Discount ({smc['pos_pct']:.0f}%) — SELL skip"
         if extra.get("score", 0) >= 2:
@@ -2253,7 +2345,7 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 
         if smc["ltf_broke_down"]:
             smc_confirms.append(f"SMC: {smc['ltf_event']}")
-        if (smc["tapped_bear_poi"] or smc["tapped_bear_5m_ob"] or smc["idm_sweep_bear"]) and body_r >= 0.50 and close_pos <= 0.32:
+        if (smc["tapped_bear_poi"] or smc["tapped_bear_5m_ob"] or smc["idm_sweep_bear"]) and body_r >= 0.50 and close_pos <= 0.28:
             smc_confirms.append("SMC: Displacement Rejection from POI")
 
         if ict["sweep_bias"] == -1:
@@ -2269,12 +2361,8 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
             ict_confirms.append("ICT: Fresh 5M Bearish FVG (SIBI)")
         if ict["bear_ifvg_fresh"]:
             ict_confirms.append("ICT: 5M Bearish Inverse FVG (IFVG)")
-        if (ict["sweep_bias"] == -1 or ict["tapped_bear_fvg"]) and body_r >= 0.50 and close_pos <= 0.32:
+        if (ict["sweep_bias"] == -1 or ict["tapped_bear_fvg"]) and body_r >= 0.50 and close_pos <= 0.28:
             ict_confirms.append("ICT: Strong Bearish Displacement")
-        direction = "SELL"
-
-    if not direction:
-        return None, f"Waiting clean candle aligned with 1H {h1_bias} (Pos: {smc['pos_pct']:.0f}%)"
 
     smc_full    = bool(smc_triggers and smc_confirms)
     ict_full    = bool(ict_triggers and ict_confirms)
@@ -2282,45 +2370,41 @@ def evaluate_master_smc_ict_signal(snap, risk_budget_usd):
 
     if smc_full and ict_full:
         setup_source, setup_badge = "SMC + ICT", "🔥 SMC + ICT A++ CONFLUENCE"
-        reasons = smc_triggers[:1] + ict_triggers[:1] + smc_confirms[:1] + ict_confirms[:1]
+        reasons = [candle_msg] + smc_triggers[:1] + ict_triggers[:1] + smc_confirms[:1]
     elif smc_full:
         setup_source, setup_badge = "SMC", "🏛️ SMC MASTER SETUP"
-        reasons = smc_triggers[:2] + smc_confirms[:1]
+        reasons = [candle_msg] + smc_triggers[:2] + smc_confirms[:1]
     elif ict_full:
         setup_source, setup_badge = "ICT", "🕰️ ICT MASTER SETUP"
-        reasons = ict_triggers[:2] + ict_confirms[:1]
+        reasons = [candle_msg] + ict_triggers[:2] + ict_confirms[:1]
     elif cross_combo:
         setup_source, setup_badge = "SMC + ICT", "⚡ SMC + ICT HYBRID"
-        reasons = (smc_triggers[:1] + ict_triggers[:1]) + (smc_confirms[:1] + ict_confirms[:1])
+        reasons = [candle_msg] + (smc_triggers[:1] + ict_triggers[:1]) + (smc_confirms[:1] + ict_confirms[:1])
     else:
-        return None, f"{direction} candle OK, waiting Trigger ({len(smc_triggers)+len(ict_triggers)}) + Confirm ({len(smc_confirms)+len(ict_confirms)})"
+        return None, f"{allowed_dir} candle OK ({candle_msg}), waiting Trigger ({len(smc_triggers)+len(ict_triggers)}) + Confirm ({len(smc_confirms)+len(ict_confirms)})"
 
     if setup_source != "SMC + ICT":
-        if direction == "BUY" and vwap_dist_atr > 3.2:
+        if allowed_dir == "BUY" and vwap_dist_atr > 3.2:
             return None, f"Trap Guard: Overextended +{vwap_dist_atr:.1f}x ATR above VWAP"
-        if direction == "SELL" and vwap_dist_atr < -3.2:
+        if allowed_dir == "SELL" and vwap_dist_atr < -3.2:
             return None, f"Trap Guard: Overextended {vwap_dist_atr:.1f}x ATR below VWAP"
 
-    if is_ranging_rev and setup_source != "SMC + ICT":
-        if not ((ict["sweep_bias"] != 0) or smc["tapped_bull_poi"] or smc["tapped_bear_poi"] or smc["idm_sweep_bull"] or smc["idm_sweep_bear"]):
-            return None, "1H RANGING — waiting Sweep/OB reversal or SMC+ICT combo"
-
     entry = round(spot, dec)
-    plan, plan_reason = build_competition_trade_plan(snap, direction, entry, risk_budget_usd)
+    plan, plan_reason = build_competition_trade_plan(snap, allowed_dir, entry, risk_budget_usd)
     if plan is None:
-        return None, f"{setup_source} {direction} mila par SL/TP Guard ne roka: {plan_reason}"
+        return None, f"{setup_source} {allowed_dir} mila par SL/TP Guard ne roka: {plan_reason}"
 
     sb_tag = " · SILVER BULLET" if ict["kz"]["silver_bullet"] != "Inactive" else ""
     return {
-        "direction": direction,
-        "action": "BUY (LONG) 🟢" if direction == "BUY" else "SELL (SHORT) 🔴",
+        "direction": allowed_dir,
+        "action": "BUY (LONG) 🟢" if allowed_dir == "BUY" else "SELL (SHORT) 🔴",
         "setup_source": setup_source,
         "setup_badge": setup_badge,
         "setup_title": f"{setup_badge}{sb_tag}",
         "entry": entry,
         **plan,
         "reasons": reasons[:4]
-    }, f"✅ EXECUTED {setup_source} {direction}"
+    }, f"✅ EXECUTED {setup_source} {allowed_dir}"
 
 # =====================================================================
 # 9. WALK-FORWARD HISTORICAL BACKTEST SIMULATOR (5M DATA)
@@ -2518,8 +2602,8 @@ def generate_master_chart(snap, signal=None):
 
         mode_hdr = f"{signal['setup_source']} RUNNER ({signal['direction']} · 1:{signal['actual_rr']:.2f} RR)" if signal else f"LIVE ANALYSIS (5M · {snap['feed_src']})"
         fig.text(0.02, 0.945, f"{info['mt5_name']} • {mode_hdr}", fontsize=10.0, fontweight="bold", color="#0f172a")
-        fig.text(0.02, 0.908, f"1H: {smc['h1_bias']} ({smc['pd_zone']}) | {ict['kz']['killzone']}", fontsize=8.2, fontweight="bold", color="#334155")
-        sub_foot = f"SL: {fmt(signal['sl_dist'], dec)} pts | Total Lot: {signal['lot']:.2f} | Risk: ${signal['risk_usd']:,.0f}" if signal else f"PO3: {ict['po3_phase']} | Feed: {snap['feed_src']}"
+        fig.text(0.02, 0.908, f"1H: {smc['h1_bias']} / 15M: {smc['m15_bias']} ({smc['pd_zone']}) | {ict['kz']['killzone']}", fontsize=8.2, fontweight="bold", color="#334155")
+        sub_foot = f"SL: {fmt(signal['sl_dist'], dec)} pts | Total Lot: {signal['lot']:.2f} | Risk: ${signal['risk_usd']:,.0f}" if signal else f"PO3: {ict['po3_phase']} | All Sessions ON ({snap['feed_src']})"
         fig.text(0.02, 0.018, sub_foot, fontsize=8.0, color="#475569")
 
         buf = io.BytesIO()
@@ -2563,7 +2647,7 @@ def format_analysis_caption(snap, section="ALL"):
     info, dec, amt, smc, ict = snap["info"], snap["info"]["decimals"], snap["amt"], snap["smc"], snap["ict"]
     head = f"🧠 <b>{esc(info['mt5_name'])} • {esc(snap['feed_src'])}</b>\n📍 <b>Spot:</b> <code>{fmt(snap['spot'], dec)}</code> | 🕒 {esc(ict['kz']['killzone'])}\n\n"
     smc_b = (
-        f"🏛️ <b>SMC:</b> 1H <b>{esc(smc['h1_bias'])}</b> ({esc(smc['pd_zone'])}) | {esc(smc['ltf_event'])}\n"
+        f"🏛️ <b>SMC:</b> 1H <b>{esc(smc['h1_bias'])}</b> / 15M <b>{esc(smc['m15_bias'])}</b> ({esc(smc['pd_zone'])}) | {esc(smc['ltf_event'])}\n"
         f"• <b>15M OB:</b> Bull {_zone_txt(smc['bull_ob'], dec)} | Bear {_zone_txt(smc['bear_ob'], dec)}\n"
         f"• <b>5M OB:</b> Bull {_zone_txt(smc['bull_ob_5m'], dec)} | Bear {_zone_txt(smc['bear_ob_5m'], dec)} | <b>IDM:</b> {esc(smc['idm_sweep_txt'])}\n\n"
     )
@@ -2600,7 +2684,7 @@ def send_why_report():
         _, reason = evaluate_master_smc_ict_signal(snap, max(avail, round(BASE_RISK_USD * scale, 2)))
         last_skip_reason[p_key] = reason
         lines.append(
-            f"• <b>{p_info['mt5_name']}</b> (<code>{fmt(snap['spot'], p_info['decimals'])}</code> | {esc(snap['feed_src'])} | ATR: <code>{fmt(snap['atr_5m'], p_info['decimals'])}</code>)\n"
+            f"• <b>{p_info['mt5_name']}</b> (<code>{fmt(snap['spot'], p_info['decimals'])}</code> | 1H:{snap['smc']['h1_bias']}/15M:{snap['smc']['m15_bias']} | ATR: <code>{fmt(snap['atr_5m'], p_info['decimals'])}</code>)\n"
             f"  └ <b>Status:</b> {esc(reason)}"
         )
     lines.append(f"\n🛡️ <b>Risk Mode:</b> {esc(r_mode)} (Avail: <code>${avail:,.0f}</code> | 5% Limit: <code>${daily_limit:,.0f}</code>) | 🕒 {ist_now().strftime('%I:%M %p IST')}")
@@ -2643,10 +2727,12 @@ def send_status():
     open_s = ", ".join([f"{t['mt5_name']} {t['direction']} {t['lot']}L (Risk ${t.get('risk_usd', 0):,.0f})" for t in open_trades]) or "None"
 
     msg = (
-        f"⚡ <b>COMPETITION RUNNER BOT STATUS (AUTO-SCALE + AUTO-SPLIT)</b>\n\n"
+        f"⚡ <b>COMPETITION RUNNER BOT STATUS (ALL SESSIONS ON)</b>\n\n"
         f"🤖 <b>Match-Trader:</b> <b>{esc(acct['status'])}</b>\n"
         f"📡 <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
+        f"🕒 <b>Sessions:</b> All Sessions Active (Gold 24x5 · BTC 24x7)\n"
         f"🔒 <b>Scaled Max Lots ({scale:.2f}x):</b> XAU <code>{xau_sp['max_lot']:.2f}L</code> | BTC <code>{btc_sp['max_lot']:.2f}L</code>\n"
+        f"🧭 <b>Bias & Candle Rules:</b> 1H+15M Aligned Only (No Ranging) · {OPPOSITE_DIR_LOCK_MIN}m Anti-Flip · Strict 5M Behavior\n"
         f"🛡️ <b>Risk Engine:</b> <b>{esc(r_mode)}</b> (Next Cap: <code>${avail_risk:,.0f}</code>)\n"
         f"💰 <b>Real Equity:</b> <code>${broker_equity:,.2f}</code> (Overall: <code>${total_pnl:+,.2f}</code> / -$10,000)\n"
         f"📉 <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> / -${daily_limit:,.0f} (Hard Lock: -${daily_lock:,.0f})\n"
@@ -2691,6 +2777,9 @@ def check_commands():
             elif txt in ["/reset", "reset"]:
                 trades_today, losses_today, closed_trades = 0, 0, []
                 open_trades = []
+                for k in ASSETS:
+                    last_trade_dir[k] = None
+                    opposite_dir_lock_until[k] = datetime.min.replace(tzinfo=timezone.utc)
                 sync_broker_account_and_positions(startup=True)
                 send_tg_message(f"✅ <b>Re-synced cleanly with Match-Trader (Equity: ${broker_equity:,.2f}, Open: {len(open_trades)}).</b>")
             elif txt in ["/all", "all"]:
@@ -2841,7 +2930,8 @@ def scan_markets():
                 sig["reward_usd"] = round(sig["tp_dist"] * sig["lot"] * c_size, 2)
 
                 trades_today += 1
-                # Track every individual filled ticket so 3-Stage Auto-Trail manages all of them
+                last_trade_dir[pair_key]          = sig["direction"]
+                opposite_dir_lock_until[pair_key] = utc_now() + timedelta(minutes=OPPOSITE_DIR_LOCK_MIN)
                 for tk in exec_res["tickets"]:
                     tk_sl_d = round(abs(tk["entry"] - tk["sl"]), info["decimals"])
                     tk_tp_d = round(abs(tk["tp"] - tk["entry"]), info["decimals"])
@@ -2873,7 +2963,7 @@ def scan_markets():
             send_tg_photo(format_signal_caption(snap, sig, exec_res, risk_mode), buf)
 
 if __name__ == "__main__":
-    print("Starting Auto-Scaled Daily-Limit Competition Runner Bot...", flush=True)
+    print("Starting All-Sessions Strict-Bias Competition Runner Bot...", flush=True)
     flush_old_updates()
     load_local_state()
     sync_broker_account_and_positions(startup=True)
@@ -2889,9 +2979,11 @@ if __name__ == "__main__":
     daily_limit, daily_lock, _, scale = get_dynamic_daily_limits()
 
     send_tg_message(
-        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (5% DAILY-LIMIT AUTO-SCALING)</b>\n"
+        "⚡ <b>COMPETITION RUNNER BOT ACTIVE (ALL SESSIONS · STRICT BIAS + CANDLE)</b>\n"
         f"• <b>Match-Trader:</b> {esc(acct_check['status'])}\n"
         f"• <b>Live Quotes:</b> XAU <code>{esc(xau_qt)}</code> | BTC <code>{esc(btc_qt)}</code>\n"
+        "• <b>Sessions:</b> All Sessions ON (Gold 24x5 · BTC 24x7 · No Session Block)\n"
+        f"• <b>Guards:</b> 1H+15M Aligned Bias Only (No Ranging) · {OPPOSITE_DIR_LOCK_MIN}m Anti-Flip · Strict 5M Candle Confirmation\n"
         f"• <b>5% Dynamic Scaling ({scale:.2f}x):</b> Daily Limit <code>-${daily_limit:,.0f}</code> | Lock <code>-${daily_lock:,.0f}</code> | Next Risk <code>${avail_r:,.0f}</code>\n"
         f"• <b>Synced Open:</b> {len(open_trades)} | <b>Daily PnL ({daily_pnl_source}):</b> <code>${daily_pnl:+,.2f}</code> | <b>Mode:</b> {esc(r_mode)}\n"
         "• <b>Commands:</b> <code>/status</code>, <code>/why</code>, <code>/backtest</code>, <code>/gold</code>, <code>/btc</code>"
