@@ -119,7 +119,7 @@ ASSETS = {
         "slip_cushion": 0.45,
         "comm_per_lot": 3.00,
         "min_sl_dist": 4.50,
-        "max_sl_dist": 16.00,        # Room for clean London/NY structure without choking
+        "max_sl_dist": 18.00,        # Room for NY volatility (dollar risk stays fixed via lot sizing)
         "min_sl_atr_mult": 1.50,
         "sl_atr_buf": 0.45,
         "min_tp_dist": 9.00,
@@ -146,7 +146,7 @@ ASSETS = {
         "slip_cushion": 35.00,
         "comm_per_lot": 3.00,
         "min_sl_dist": 400.00,
-        "max_sl_dist": 1600.00,      # Realistic structural room for BTC volatility
+        "max_sl_dist": 1800.00,      # Realistic structural room for BTC volatility
         "min_sl_atr_mult": 2.00,
         "sl_atr_buf": 0.50,
         "min_tp_dist": 800.00,
@@ -550,10 +550,9 @@ def mt_get_closed_positions_today(force=False):
                 continue
 
             mt_route_cache["closed_idx"] = idx
-            today_pnl    = 0.0
-            today_cnt    = 0
-            today_losses = 0
-            today_items  = {}
+            today_pnl   = 0.0
+            today_items = {}
+            setup_groups = {}
 
             for p in items:
                 if not isinstance(p, dict):
@@ -581,13 +580,25 @@ def mt_get_closed_positions_today(force=False):
                     net  = prof + comm + swap
 
                 today_pnl += net
-                today_cnt += 1
-                if net < -50.0:
-                    today_losses += 1
                 pid = str(p.get("id") or p.get("positionId") or "")
                 if pid:
                     today_items[pid] = {"net_pnl": round(net, 2), "close_price": p.get("closePrice")}
 
+                # Group split tickets belonging to the same setup (same symbol, side, and open/close minute)
+                sym_n  = _norm_sym(p.get("symbol") or "")
+                side_n = str(p.get("side") or p.get("type") or "").upper()
+                ot     = p.get("openTime") or p.get("createdAt")
+                grp_ts = cdt
+                if ot is not None:
+                    try:
+                        grp_ts = pd.to_datetime(ot, unit="ms" if isinstance(ot, (int, float)) and ot > 1e11 else ("s" if isinstance(ot, (int, float)) else None), utc=True)
+                    except Exception:
+                        grp_ts = cdt
+                grp_key = (sym_n, side_n, grp_ts.strftime("%Y-%m-%d %H:%M"))
+                setup_groups[grp_key] = setup_groups.get(grp_key, 0.0) + net
+
+            today_cnt    = len(setup_groups)
+            today_losses = sum(1 for g_net in setup_groups.values() if g_net < -50.0)
             return {"realized_pnl": round(today_pnl, 2), "count": today_cnt, "losses": today_losses, "items": today_items}
         except Exception:
             continue
@@ -1162,6 +1173,7 @@ def sync_broker_account_and_positions(startup=False):
     closed_trs = [tr for tr in list(open_trades) if str(tr.get("mt_position_id") or "") and str(tr.get("mt_position_id") or "") not in live_by_id]
     unmatched_lot_sum = sum(float(t.get("lot") or 0.0) for t in closed_trs if str(t.get("mt_position_id") or "") not in closed_map)
     closed_any = False
+    lost_groups_this_sync = set()
 
     for tr in closed_trs:
         pid = str(tr.get("mt_position_id") or "")
@@ -1180,8 +1192,10 @@ def sync_broker_account_and_positions(startup=False):
         r_mult        = round(real_net / init_risk_usd, 2)
         if real_net < -50.0:
             res_lbl = "LOSS"
-            if hist_today is None:
+            grp_id  = (tr["pair_key"], tr["direction"], str(tr.get("opened_at_utc") or "")[:16])
+            if hist_today is None and grp_id not in lost_groups_this_sync:
                 losses_today += 1
+                lost_groups_this_sync.add(grp_id)
             pair_cooldown_until[tr["pair_key"]] = utc_now() + timedelta(minutes=12)
         elif real_net > 50.0:
             res_lbl = "WIN"
@@ -1824,10 +1838,30 @@ def compute_master_smc(df_5m, df_15m, df_1h, spot, dec=2):
             return bool(float(post["Low"].min()) <= (zone["top"] + atr_5m * 0.25) and c0_close >= zone["bot"])
         return bool(float(post["High"].max()) >= (zone["bot"] - atr_5m * 0.25) and c0_close <= zone["top"])
 
-    tapped_bull_poi   = _post_15m_tapped(nearest_bull_ob, True) or _post_15m_tapped(nearest_bull_bb, True)
-    tapped_bear_poi   = _post_15m_tapped(nearest_bear_ob, False) or _post_15m_tapped(nearest_bear_bb, False)
-    tapped_bull_5m_ob = _post_5m_tapped(nearest_bull_ob_5m, True)
-    tapped_bear_5m_ob = _post_5m_tapped(nearest_bear_ob_5m, False)
+    tapped_bull_obs    = [z for z in bull_obs if _post_15m_tapped(z, True)]
+    tapped_bull_bbs    = [z for z in bull_breakers if _post_15m_tapped(z, True)]
+    tapped_bear_obs    = [z for z in bear_obs if _post_15m_tapped(z, False)]
+    tapped_bear_bbs    = [z for z in bear_breakers if _post_15m_tapped(z, False)]
+    tapped_bull_5m_obs = [z for z in bull_obs_5m if _post_5m_tapped(z, True)]
+    tapped_bear_5m_obs = [z for z in bear_obs_5m if _post_5m_tapped(z, False)]
+
+    if tapped_bull_obs:
+        nearest_bull_ob = tapped_bull_obs[-1]
+    if tapped_bull_bbs:
+        nearest_bull_bb = tapped_bull_bbs[-1]
+    if tapped_bear_obs:
+        nearest_bear_ob = tapped_bear_obs[-1]
+    if tapped_bear_bbs:
+        nearest_bear_bb = tapped_bear_bbs[-1]
+    if tapped_bull_5m_obs:
+        nearest_bull_ob_5m = tapped_bull_5m_obs[-1]
+    if tapped_bear_5m_obs:
+        nearest_bear_ob_5m = tapped_bear_5m_obs[-1]
+
+    tapped_bull_poi   = bool(tapped_bull_obs or tapped_bull_bbs)
+    tapped_bear_poi   = bool(tapped_bear_obs or tapped_bear_bbs)
+    tapped_bull_5m_ob = bool(tapped_bull_5m_obs)
+    tapped_bear_5m_ob = bool(tapped_bear_5m_obs)
 
     sw15_h, sw15_l = detect_swings(sub_15, left=2, right=2)
     eq_tol = atr_15m * 0.25
@@ -2010,8 +2044,8 @@ def compute_master_ict(df_5m, df_15m, spot, dec=2, is_crypto=False, smt_data=Non
     tapped_bull_fvg = False
     for g in reversed(bull_fvgs):
         if 1 <= g["bars_ago"] <= 24:
-            post_bars = sub_5.iloc[max(g["sub_idx"] + 1, len(sub_5) - 2):]
-            if not post_bars.empty and float(post_bars["Low"].min()) <= (g["top"] + atr_5m * 0.18) and c0_cl >= g["bot"]:
+            post_bars = sub_5.iloc[max(g["sub_idx"] + 1, len(sub_5) - 3):]
+            if not post_bars.empty and float(post_bars["Low"].min()) <= (g["top"] + atr_5m * 0.20) and c0_cl >= g["bot"]:
                 tapped_bull_fvg = True
                 near_bull_fvg = g
                 break
@@ -2019,8 +2053,8 @@ def compute_master_ict(df_5m, df_15m, spot, dec=2, is_crypto=False, smt_data=Non
     tapped_bear_fvg = False
     for g in reversed(bear_fvgs):
         if 1 <= g["bars_ago"] <= 24:
-            post_bars = sub_5.iloc[max(g["sub_idx"] + 1, len(sub_5) - 2):]
-            if not post_bars.empty and float(post_bars["High"].max()) >= (g["bot"] - atr_5m * 0.18) and c0_cl <= g["top"]:
+            post_bars = sub_5.iloc[max(g["sub_idx"] + 1, len(sub_5) - 3):]
+            if not post_bars.empty and float(post_bars["High"].max()) >= (g["bot"] - atr_5m * 0.20) and c0_cl <= g["top"]:
                 tapped_bear_fvg = True
                 near_bear_fvg = g
                 break
@@ -2312,7 +2346,7 @@ def build_competition_trade_plan(snap, direction, entry, risk_budget_usd):
             if w_lvl is None:
                 continue
             dist_to_wall = (w_lvl - entry) if direction == "BUY" else (entry - w_lvl)
-            if 0 < dist_to_wall < (cand_sl_dist * 1.40):
+            if 0 < dist_to_wall < (cand_sl_dist * 1.00):
                 wall_block = f"Opposing {w_name} saamne ({fmt(dist_to_wall, dec)} pts)"
                 break
         if wall_block:
